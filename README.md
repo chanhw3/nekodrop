@@ -1,3 +1,5 @@
+> **[Portable iPhone edition for Windows x64](docs/IPHONE-LAN.md)** · Use NekoDrop-LAN.exe with LocalSend on your iPhone. This edition leaves Wi-Fi drivers under Windows control. The main installer described below is a separate product.
+
 <p align="center">
   <img src="app/assets/nekodrop.png" width="128" alt="nekodrop">
 </p>

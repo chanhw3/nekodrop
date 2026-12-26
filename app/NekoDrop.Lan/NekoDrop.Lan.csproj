@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>NekoDrop-LAN</AssemblyName>
+    <RootNamespace>NekoDrop.Lan</RootNamespace>
+    <Version>0.1.0</Version>
+    <Description>Portable iPhone transfers over a private LAN</Description>
+    <ApplicationIcon>../assets/nekodrop.ico</ApplicationIcon>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="QRCoder" Version="1.10.0" />
+    <EmbeddedResource Include="../../sdk/radio/catalog.json" LogicalName="catalog.json" />
+    <EmbeddedResource Include="QRCoder-LICENSE.txt" LogicalName="QRCoder-LICENSE.txt" />
+  </ItemGroup>
+</Project>
