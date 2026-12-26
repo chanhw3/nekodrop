@@ -1,0 +1,45 @@
+name: iPhone LAN
+on:
+  push:
+    branches: [feature/iphone-lan]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        id: sdk
+        with:
+          dotnet-version: '8.0.428'
+      # Keep the implicit ILLink package aligned with packages.lock.json.
+      - name: Select the locked SDK on multi-SDK runners
+        run: dotnet new globaljson --sdk-version ${{ steps.sdk.outputs.dotnet-version }} --roll-forward disable
+      - name: Restore locked dependencies
+        run: dotnet restore app/NekoDrop.Lan --locked-mode
+      - name: Test transfers over loopback
+        run: dotnet run --project app/NekoDrop.Lan.Tests -c Release
+      - name: Publish portable Windows x64 executable
+        run: dotnet publish app/NekoDrop.Lan -c Release -r win-x64 --self-contained true --no-restore -o "$env:RUNNER_TEMP/iphone-lan"
+      - name: Smoke test and hash the published executable
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'iphone-lan/NekoDrop-LAN.exe'
+          $process = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Smoke test exited with $($process.ExitCode)" }
+          $digest = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          "$digest  NekoDrop-LAN.exe" | Set-Content "$exe.sha256" -Encoding ascii
+          "NekoDrop-LAN.exe SHA-256 $digest" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NekoDrop-LAN-win-x64
+          path: ${{ runner.temp }}/iphone-lan/NekoDrop-LAN.exe*
+          if-no-files-found: error
