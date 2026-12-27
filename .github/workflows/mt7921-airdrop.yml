@@ -1,0 +1,42 @@
+name: MT7921 native AirDrop
+on:
+  push:
+    branches: [feature/mt7921-airdrop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 75
+    env:
+      NEKODROP_MT7921_ONLY: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          shared-key: mt7921-msvc
+          cache-bin: 'false'
+          cache-on-failure: 'true'
+      - name: Build the native client and service
+        run: |
+          cargo build --locked --release --manifest-path rust/Cargo.toml -p nekodrop-gpui -p nekodrop-engine 2>&1 | Tee-Object ci-build.log
+          if ($LASTEXITCODE) { throw "Native build failed" }
+      - name: Annotate build errors
+        if: failure()
+        run: |
+          Get-ChildItem ci-*.log | ForEach-Object {
+            $tail = (Get-Content $_ -Tail 60) -join "`n"
+            $escaped = $tail.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error::$escaped"
+          }
