@@ -203,7 +203,12 @@ fn matches_original(o: &Owner, c: &card::CardInfo, inf: &str) -> bool {
 // driver, a shared WUDFRd service name or the global service.json cannot identify
 // the driver that owned this particular adapter before the transfer.
 // True only after successful verification and removal of a recorded handoff.
-pub fn return_mt7921(base: &Path, c: &card::CardInfo, preferred: &str) -> io::Result<bool> {
+pub fn return_mt7921(
+    base: &Path,
+    c: &card::CardInfo,
+    preferred: &str,
+    require_probe: bool,
+) -> io::Result<bool> {
     let dir = folder(base, &c.instance_id);
     storage::check(&dir)?;
     let current = || card::find(Some(&c.instance_id))
@@ -225,11 +230,9 @@ pub fn return_mt7921(base: &Path, c: &card::CardInfo, preferred: &str) -> io::Re
     if !matches_owner(&owner, &device) || original_hash(&device, &path)? != original.sha256 {
         return Err(io::Error::other("MT7921 identity or original INF changed; refusing to guess a replacement"));
     }
-    if owned_proxy(&owner, &device) {
-        card::bind_instance(&owner.instance, &inf, None).map_err(io::Error::other)?;
-    } else if !matches_original(&owner, &device, &inf) {
-        return Err(io::Error::other("unknown MT7921 driver; cannot safely hand it back"));
-    }
+    restore_mt7921_binding(&owner, &device, &inf, require_probe, probe_mt7921, |instance, path| {
+        card::bind_instance(instance, path, None).map_err(io::Error::other)
+    })?;
 
     let start = Instant::now();
     let mut restarted = false;
@@ -342,6 +345,42 @@ fn owned_proxy(owner: &Owner, c: &card::CardInfo) -> bool {
         && card::bound_to_our_proxy(c)
 }
 
+fn restore_mt7921_binding(
+    owner: &Owner,
+    device: &card::CardInfo,
+    inf: &str,
+    require_probe: bool,
+    probe: impl FnOnce(&str) -> io::Result<()>,
+    bind: impl FnOnce(&str, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    // Only a verified proxy is safe to probe. A stale PCIe fault flag can
+    // survive the driver already being returned to Windows.
+    if matches_original(owner, device, inf) {
+        return Ok(());
+    }
+    if !owned_proxy(owner, device) {
+        return Err(io::Error::other("unknown MT7921 driver; cannot safely hand it back"));
+    }
+    // A blind rebind after an interrupted session could hang Windows.
+    if require_probe {
+        probe(&owner.instance)?;
+    }
+    bind(&owner.instance, inf)
+}
+
+fn probe_mt7921(instance: &str) -> io::Result<()> {
+    let engine = std::env::current_exe()?;
+    let root = engine.parent().ok_or(io::ErrorKind::NotFound)?;
+    let radio = root.join("radio").join("nekodrop-radio-mtk.exe");
+    storage::check(&root.join("radio"))?;
+    storage::check(&radio)?;
+    let mut cmd = Command::new(radio);
+    cmd.args(["--probe", "--instance", instance]);
+    storage::run(cmd, 8).map(|_| ()).map_err(|_| {
+        io::Error::other("MT7921 did not respond. Fully power off the PC before retrying recovery.")
+    })
+}
+
 // Both CLI recovery routes hold the same exclusive lease as the service.
 pub fn recover_stopped_mt7921(base: &Path) -> io::Result<()> {
     let c = card::find(None)
@@ -349,7 +388,9 @@ pub fn recover_stopped_mt7921(base: &Path) -> io::Result<()> {
     if !stopped() {
         return Err(io::Error::other("cannot confirm NekoDropService is stopped"));
     }
-    return_mt7921(base, &c, "")?;
+    // No running service can vouch for the last radio shutdown. Require a
+    // successful probe if (and only if) our proxy still owns the adapter.
+    return_mt7921(base, &c, "", true)?;
     let current = card::find(Some(&c.instance_id))
         .ok_or_else(|| io::Error::other("MT7921 missing after recovery"))?;
     preflight_mt7921(base, &current)
@@ -471,6 +512,8 @@ mod tests {
                 }),
             };
             assert!(matches_original(&owner, &c, inf) && validate_vendor(&c, inf));
+            restore_mt7921_binding(&owner, &c, inf, true,
+                |_| panic!("already returned to Windows"), |_, _| panic!("unexpected rebind")).unwrap();
             assert!(!matches_original(&owner, &c, r"C:\Windows\INF\oem15.inf"));
             c.problem = 10;
             assert!(!validate_vendor(&c, inf));
@@ -481,6 +524,20 @@ mod tests {
             c.provider = c.profile.proxy_provider.clone();
             assert!(!matches_original(&owner, &c, inf));
             assert!(!validate_vendor(&c, inf));
+            let failure = restore_mt7921_binding(&owner, &c, inf, true,
+                |instance| {
+                    assert_eq!(instance, owner.instance);
+                    Err(io::ErrorKind::TimedOut.into())
+                }, |_, _| panic!("must not bind an unresponsive card"));
+            assert_eq!(failure.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            let mut bound = false;
+            restore_mt7921_binding(&owner, &c, inf, true, |_| Ok(()), |instance, path| {
+                assert_eq!(instance, owner.instance);
+                assert_eq!(path, inf);
+                bound = true;
+                Ok(())
+            }).unwrap();
+            assert!(bound);
         }
     }
 

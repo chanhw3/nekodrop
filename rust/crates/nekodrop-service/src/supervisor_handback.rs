@@ -98,13 +98,11 @@ impl Supervisor {
                 }
                 return Ok(());
             }
-            if cfg.card_off_bus && self.hw.still_off_bus(&c) {
-                return Err("MT7921 is not responding. Power off fully before retrying recovery.".into());
-            }
             // Do not announce Off until the original driver and WLAN interface
             // are usable. The worker gate serializes recovery with the next wake.
-            let restored = crate::recovery::return_mt7921(base, &c, &preferred)
-                .map_err(|e| format!("MT7921 handback failed: {e}"))?;
+            let restored = crate::recovery::return_mt7921(
+                base, &c, &preferred, cfg.card_off_bus || !claimed || reset,
+            ).map_err(|e| format!("MT7921 handback failed: {e}"))?;
             let mut s = self.lock();
             if s.rt.proxy_ready && !restored {
                 return Err("MT7921 handback record missing; unable to confirm the original driver".into());

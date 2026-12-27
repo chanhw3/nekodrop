@@ -173,9 +173,6 @@ impl HardwareBackend for WindowsHardwareBackend {
                 .join(radio_backends::chip_exe_name(c.profile.chip)),
         );
         cmd.arg("--probe");
-        if crate::MT7921_ONLY {
-            cmd.arg("--instance").arg(&c.instance_id);
-        }
         storage::run(cmd, 8).map_or(true, |s| s.contains("the card stopped answering on PCIe"))
     }
     fn initialize(&self) -> Result<()> {
