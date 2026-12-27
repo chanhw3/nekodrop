@@ -40,6 +40,9 @@ impl PluginInstaller {
         app_dir: &Path,
         hooks: &dyn PluginPlatformHooks,
     ) -> (i32, String) {
+        if crate::MT7921_ONLY {
+            return (1, "Plugin changes are disabled for the personal build".into());
+        }
         let mut result_path: Option<PathBuf> = None;
         let mut cleaned: Vec<String> = Vec::with_capacity(args.len());
         let mut idx = 0;

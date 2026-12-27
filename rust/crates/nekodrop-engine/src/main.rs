@@ -11,10 +11,12 @@
 //!    `nekodrop-quickshare`, `nekodrop-xiaomi`, `nekodrop-flclash-link`.
 //! 2. First CLI argument (`argv[1]`): `<applet> [args...]`, `--selftest`, or `--list`.
 
+use nekodrop_core::MT7921_ONLY;
 use std::path::Path;
 use std::process::ExitCode;
 
-const APPLETS: &[&str] = &[
+const PERSONAL_APPLETS: &[&str] = &["airdrop", "service", "cli"];
+const STANDARD_APPLETS: &[&str] = &[
     "airdrop",
     "localsend",
     "mta",
@@ -25,6 +27,7 @@ const APPLETS: &[&str] = &[
     "cli",
     "flclash-link",
 ];
+const APPLETS: &[&str] = if MT7921_ONLY { PERSONAL_APPLETS } else { STANDARD_APPLETS };
 
 fn applet_from_argv0(argv0: Option<&str>) -> Option<&'static str> {
     let raw = argv0?;
@@ -44,6 +47,15 @@ fn applet_from_argv0(argv0: Option<&str>) -> Option<&'static str> {
 }
 
 fn dispatch(applet: &str, args: Vec<String>) -> Option<ExitCode> {
+    // Both the executable-name and the argument-based entry points pass this gate.
+    let applet = if applet == "service-rs" { "service" } else { applet };
+    if !APPLETS.contains(&applet) {
+        return None;
+    }
+    if MT7921_ONLY && applet == "airdrop" && args.iter().any(|arg| arg == "--take-all") {
+        eprintln!("The personal build requires confirmation for incoming files.");
+        return Some(ExitCode::FAILURE);
+    }
     match applet {
         "airdrop" => Some(nekodrop_airdrop::cli::run_from_args(args)),
         "localsend" => Some(nekodrop_localsend::cli::run_from_args(args)),
@@ -51,7 +63,7 @@ fn dispatch(applet: &str, args: Vec<String>) -> Option<ExitCode> {
         "mtav1" => Some(nekodrop_mtav1::run_from_args(args)),
         "quickshare" => Some(nekodrop_quickshare::cli::run_from_args(args)),
         "xiaomi" => Some(nekodrop_xiaomi::run_from_args(args)),
-        "service" | "service-rs" => Some(nekodrop_service::run_from_args(args)),
+        "service" => Some(nekodrop_service::run_from_args(args)),
         "cli" => Some(nekodrop_cli::run_from_args(args)),
         "flclash-link" => Some(nekodrop_flclash_link::run_from_args(args)),
         _ => None,
@@ -70,17 +82,22 @@ fn run_all_selftests() -> ExitCode {
         ("xiaomi", &["--selftest"]),
         ("cli", &["selftest"]),
     ];
+    let mut passed = 0;
     for (applet, args) in checks {
+        if !APPLETS.contains(applet) {
+            continue;
+        }
         let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
         let code = dispatch(applet, owned).unwrap_or(ExitCode::FAILURE);
         if code != ExitCode::SUCCESS {
             eprintln!("nekodrop-engine selftest failed in applet: {applet}");
             return code;
         }
+        passed += 1;
     }
     println!(
         "nekodrop-engine selftest: all {} applets passed",
-        checks.len()
+        passed
     );
     ExitCode::SUCCESS
 }
@@ -127,6 +144,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mt7921_only_exposes_native_airdrop_service_and_cli() {
+        assert_eq!(PERSONAL_APPLETS, &["airdrop", "service", "cli"]);
+        for name in ["localsend", "mta", "mtav1", "quickshare", "xiaomi", "flclash-link"] {
+            assert!(!PERSONAL_APPLETS.contains(&name));
+            assert_eq!(APPLETS.contains(&name), !MT7921_ONLY);
+            if MT7921_ONLY {
+                assert!(dispatch(name, vec!["--help".into()]).is_none());
+            }
+        }
+        if MT7921_ONLY {
+            assert_eq!(dispatch("airdrop", vec!["--take-all".into()]), Some(ExitCode::FAILURE));
+        }
+    }
+
+    #[test]
     fn argv0_stem_dispatch_matches_legacy_names() {
         assert_eq!(
             applet_from_argv0(Some(r"C:\Program Files\nekodrop\nekodrop-airdrop.exe")),
@@ -163,7 +195,8 @@ mod tests {
                     })
                     .into_iter()
                     .filter_map(|(applet, run)| {
-                        (run.join().ok().flatten() != Some(ExitCode::SUCCESS)).then_some(applet)
+                        let expected = super::APPLETS.contains(&applet).then_some(ExitCode::SUCCESS);
+                        (run.join().ok() != Some(expected)).then_some(applet)
                     })
                     .collect()
             });

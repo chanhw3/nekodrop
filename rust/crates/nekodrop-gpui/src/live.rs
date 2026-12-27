@@ -910,6 +910,28 @@ fn search_lifetime_is_not_receiver_lifetime() {
     assert!(b.should_stop(true, now)); // explicit short discovery
 }
 
+fn mt7921_transition(active: bool, busy: bool) -> Option<&'static str> {
+    match (active, busy) {
+        (true, false) => Some("transfer-done"),
+        (false, true) => Some("wake"),
+        _ => None,
+    }
+}
+
+#[test]
+fn mt7921_returns_after_the_last_offer_or_transfer_only() {
+    let mut active = false;
+    let mut commands = Vec::new();
+    // Two overlapping jobs, a rejected offer, and another idle UI tick.
+    for count in [0, 1, 2, 1, 0, 1, 0, 0] {
+        if let Some(cmd) = mt7921_transition(active, count != 0) {
+            commands.push(cmd);
+            active = count != 0;
+        }
+    }
+    assert_eq!(commands, ["wake", "transfer-done", "wake", "transfer-done"]);
+}
+
 async fn run(
     core: CoreRuntime,
     mut rx: mpsc::UnboundedReceiver<Action>,
@@ -953,7 +975,7 @@ async fn run(
     L::use_lang(&settings.language);
     tr.reconcile(&d.core, &settings);
     let mut browse = Browse::default();
-    let mut radio = crate::radio::Radio::new(d.core.service_link().is_some());
+    let mut radio = crate::radio::Radio::new(!nekodrop_core::MT7921_ONLY && d.core.service_link().is_some());
     radio.configure(&d.core, &settings, false);
     if let Some(link) = d.core.service_link() {
         link.request_status().await;
@@ -1061,7 +1083,7 @@ async fn run(
                      check_clash = watcher.next_check(std::time::Instant::now()).into();
                      continue;
                  },
-                 _=tokio::time::sleep_until(check_clash), if !updating && !cfg!(test) && watcher_job.is_empty()=>{
+                 _=tokio::time::sleep_until(check_clash), if !nekodrop_core::MT7921_ONLY && !updating && !cfg!(test) && watcher_job.is_empty()=>{
                      let mut repair = std::mem::take(&mut watcher);
                      let path = module_file.clone();
                      let setting = settings.clash_link.clone();
@@ -1364,7 +1386,7 @@ async fn run(
                         }
                         if let Some(link) = d.core.service_link() {
                             link.set_panel_visible(visible).await;
-                            if on {
+                            if on && !nekodrop_core::MT7921_ONLY {
                                 link.wake().await;
                             }
                         }
@@ -1746,7 +1768,7 @@ async fn run(
                         if !was_enabled && settings.apple_id_on {renewal.retry(std::time::Instant::now());}
                         tr.reconcile(&d.core, &settings);
                         radio.configure(&d.core, &settings, tr.is_looking());
-                        if !was_listening && settings.discoverable {
+                        if !nekodrop_core::MT7921_ONLY && !was_listening && settings.discoverable {
                             if let Some(link) = d.core.service_link() { link.wake().await; }
                         }
                         dirty = true
@@ -1877,7 +1899,7 @@ async fn run(
                     dirty |= s.protocols != protocols;
                     s.protocols = protocols;
                     s.online = !s.protocols.is_empty();
-                    if counter % 250 == 1 && (browse.panel || tr.has_air_work()) {
+                    if counter % 250 == 1 && (tr.has_air_work() || (browse.panel && !nekodrop_core::MT7921_ONLY)) {
                         if let Some(link) = d.core.service_link() {
                             link.touch().await;
                         }
@@ -2016,12 +2038,28 @@ async fn run(
                 if mtav1_busy != mtav1_hold && link.hold_radio(mtav1_busy) {
                     mtav1_hold = mtav1_busy;
                 }
-                if air != air_active {
+                if !nekodrop_core::MT7921_ONLY && air != air_active {
                     if air { link.touch().await; }
                     else if tr.finished() { link.transfer_done().await; }
                 }
             }
-            air_active = air;
+            if !nekodrop_core::MT7921_ONLY {
+                air_active = air;
+            }
+        }
+        // Every job in this profile is AirDrop. The regular radio_activity()
+        // signal covers payload bytes only. Count offers and queued sends too,
+        // so declining, cancelling or failing before the first byte releases
+        // the adapter. Check after sweeps even when a UI tick cleared dirty.
+        if nekodrop_core::MT7921_ONLY {
+            let busy = !tr.finished();
+            if let Some(command) = mt7921_transition(air_active, busy) {
+                if let Some(link) = d.core.service_link().filter(|l| l.is_connected()) {
+                    if link.send_command(json!({"do": command})).await {
+                        air_active = busy;
+                    }
+                }
+            }
         }
     }
     drop(radio);

@@ -229,6 +229,8 @@ async fn drive(
  E::TrayQuit=>{host.stop();let _=cx.update(|cx|cx.quit());return}
  E::TrayLeftClick=>toggle=true,
  E::TrayOpenMain=>open=Some(Main),
+ E::TrayOpenWifi | E::TrayOpenSettings(_) if nekodrop_core::MT7921_ONLY => {open=Some(Page::Settings);tab=Some(0)}
+ E::TrayToggleAutoAccept | E::TraySelectMode(_) if nekodrop_core::MT7921_ONLY => open=Some(Main),
  E::TrayOpenWifi=>open=Some(Wifi),E::TrayOpenSettings(target)=>{open=Some(Page::Settings);tab=Some(match target.as_str(){"network"=>1,"appleid"=>2,"share"|"mta"=>3,"plugins"=>4,"store"=>5,"advanced"|"hardware"=>6,"about"|"updates"=>7,_=>0})},
  E::TrayPluginAction{plugin_id,action_id}=>l.send(Action::PluginAction(json!({"source":"tray","pluginId":plugin_id,"actionId":action_id}))),
  E::TrayRunReport=>l.send(Action::Report),

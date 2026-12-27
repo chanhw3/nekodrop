@@ -391,6 +391,9 @@ pub struct PluginHost {
 impl PluginHost {
     pub fn load(root: &Path) -> Self {
         let mut host = Self::default();
+        if crate::MT7921_ONLY {
+            return host;
+        }
         let Ok(entries) = std::fs::read_dir(root) else {
             return host;
         };

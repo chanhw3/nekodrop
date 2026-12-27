@@ -863,7 +863,7 @@ impl Transfers {
                         what: what.clone(),
                         protocol: protocol.into(),
                         hero_image_path: icon.clone(),
-                        allow_always: protocol == "airdrop",
+                        allow_always: protocol == "airdrop" && !nekodrop_core::MT7921_ONLY,
                         title_text: if protocol == "airdrop" {
                             L::f("ask.title", &[&sender])
                         } else {
@@ -1396,7 +1396,7 @@ impl Transfers {
                     dismiss_ask(&request.token);
                     request.deferred = None;
                     request.receiving = true;
-                    if request.protocol == "airdrop" && a["alwaysAccept"] == true {
+                    if !nekodrop_core::MT7921_ONLY && request.protocol == "airdrop" && a["alwaysAccept"] == true {
                         if let Some(ask) = self
                             .peers
                             .iter()

@@ -650,6 +650,15 @@ fn installed_floor(version: &str) -> NumericVersion {
 
 /// Checks GitHub for updates against [`crate::APP_VERSION`].
 pub async fn check_updates(include_preview: bool, cache_path: &Path) -> CheckResult {
+    if crate::MT7921_ONLY {
+        return CheckResult {
+            status: CheckStatus::Failed,
+            release: None,
+            newer_tag: None,
+            page_url: None,
+            detail: Some("Upstream updates are disabled for the personal build".into()),
+        };
+    }
     let current = installed_floor(crate::APP_VERSION);
     check_updates_with(current, include_preview, cache_path, &UpdateEndpoints::default()).await
 }
@@ -924,6 +933,9 @@ pub async fn download_verified_installer(
     dest_dir: &Path,
     progress: Option<&(dyn Fn(DownloadProgress) + Send + Sync)>,
 ) -> Result<PathBuf, String> {
+    if crate::MT7921_ONLY {
+        return Err("Upstream updates are disabled for the personal build".into());
+    }
     fs::create_dir_all(dest_dir).map_err(|e| format!("create update dir: {e}"))?;
     let path = dest_dir.join(format!("nekodrop-{}-setup.exe", release.version));
     let http = build_http_client(Duration::from_secs(600), "nekodrop-updater")?;

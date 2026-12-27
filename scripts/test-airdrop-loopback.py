@@ -2,14 +2,17 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """End-to-end check of nekodrop-airdrop.exe without a radio or an iPhone.
 
-Starts two engines in --loopback mode on ::1: one receives (--take-all), the
+Starts two engines in --loopback mode on ::1. One receives and the
 other finds it as a fixed peer, sends a small file, a 3 MB file with a
 non-ASCII name and a FileIcon preview, then a link. Every file must arrive with
 the same SHA-256. A same-name replacement must receive neither files nor links.
 Needs IPv6 loopback (any Windows install has it).
+With --confirm, decline one offer and explicitly approve each expected transfer.
 
     python scripts/test-airdrop-loopback.py [path\\to\\nekodrop-airdrop.exe]
+    python scripts/test-airdrop-loopback.py path\\to\\nekodrop-engine.exe --confirm
 """
+import argparse
 import hashlib
 import json
 import os
@@ -28,11 +31,12 @@ PORT = 18771
 TIMEOUT = 60
 
 
-def find_exe():
-    if len(sys.argv) > 1:
-        return Path(sys.argv[1])
+def find_exe(path):
+    if path is not None:
+        return path.resolve(strict=True)
     for c in ('rust/target/release/nekodrop-airdrop.exe', 'rust/target/release/nekodrop-airdrop',
-              'build/stage/nekodrop-airdrop.exe'):
+              'build/stage/nekodrop-airdrop.exe', 'rust/target/release/nekodrop-engine.exe',
+              'rust/target/release/nekodrop-engine', 'build/stage/nekodrop-engine.exe'):
         if (REPO / c).exists():
             return REPO / c
     sys.exit('nekodrop-airdrop not found: build it with cargo build --release -p nekodrop-airdrop')
@@ -45,7 +49,8 @@ class Engine:
         self.log = work / f'{role}.log'
         env = os.environ.copy()
         env.pop('NEKODROP_IDENTITY', None)  # Each fixture must use its own temporary identity.
-        self.proc = subprocess.Popen([str(exe), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        applet = ['airdrop'] if exe.stem.lower() == 'nekodrop-engine' else []
+        self.proc = subprocess.Popen([str(exe), *applet, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=open(self.log, 'wb'), cwd=work, env=env)
         threading.Thread(target=self._read, daemon=True).start()
 
@@ -87,13 +92,30 @@ class Engine:
         except Exception:
             self.proc.kill()
 
+    def answer(self, asked, *, accept, files=(), urls=()):
+        if (asked.get('waits') is not True or not asked.get('id')
+                or [f['name'] for f in asked['files']] != [p.name for p in files]
+                or asked['urls'] != list(urls)):
+            raise SystemExit(f'Expected a pending offer for the selected payload: {asked}')
+        self.do(do='answer', id=asked['id'], accept=accept)
+        reply = self.wait(lambda e: e.get('event') == 'answered' and e.get('id') == asked['id'],
+                          'confirmation response')
+        if reply.get('how') != ('accepted' if accept else 'declined'):
+            raise SystemExit(f'Wrong receiver decision: {reply}')
+
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def main():
-    exe = find_exe()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('exe', nargs='?', type=Path)
+    parser.add_argument('--confirm', action='store_true', default='NEKODROP_MT7921_ONLY' in os.environ,
+                        help='Exercise per-transfer confirmation and refusal without --take-all')
+    args = parser.parse_args()
+    exe = find_exe(args.exe)
+    receive_flags = [] if args.confirm else ['--take-all']
     work = Path(tempfile.mkdtemp(prefix='nekodrop-airdrop-loopback-'))
     inbox, outbox = work / 'inbox', work / 'outbox'
     inbox.mkdir()
@@ -104,12 +126,14 @@ def main():
     big.write_bytes(os.urandom(3 * 1024 * 1024))
     icon = base64.b64encode(b'\xff\xd8\xff\xe0' + os.urandom(2000)).decode()
 
-    receiver = Engine(exe, 'receiver', ['--loopback', '--take-all', '--name', 'Loopback Receiver',
+    receiver = Engine(exe, 'receiver', ['--loopback', *receive_flags, '--name', 'Loopback Receiver',
                                         '--port', str(PORT), '--outdir', str(inbox), '--keys', str(work / 'keys-r')], work)
     sender = None
     ok = False
     try:
-        receiver.wait(lambda e: e.get('event') == 'ready', 'ready')
+        ready = receiver.wait(lambda e: e.get('event') == 'ready', 'ready')
+        if ready.get('ask') is not args.confirm:
+            raise SystemExit(f'Unexpected confirmation mode: {ready}')
         receiver.wait(lambda e: e.get('event') == 'receiving' and e.get('on'), 'receiving on')
         print(f'receiver listening on [::1]:{PORT}')
         sender = Engine(exe, 'sender', ['--loopback', '--name', 'Loopback Sender', '--port', str(PORT + 1),
@@ -125,8 +149,21 @@ def main():
         if not target or target == peer['id']:
             raise SystemExit('expected a separate discovery handle')
 
+        if args.confirm:
+            sender.do(do='send', id='t0', peer=target, files=[str(small)])
+            asked = receiver.wait(lambda e: e.get('event') == 'asked', 'offer to decline')
+            receiver.answer(asked, accept=False, files=[small])
+            sender.wait(lambda e: e.get('event') == 'send' and e.get('id') == 't0'
+                        and e.get('state') == 'declined', 'sender notified of refusal')
+            if any(inbox.iterdir()):
+                raise SystemExit('Declined transfer left a file in the inbox')
+            print('declined offer left inbox empty')
+
         for n, (files, extra) in enumerate([([small], {}), ([big], {'icon': icon})], 1):
             sender.do(do='send', id=f't{n}', peer=peer['id'] if n == 1 else target, files=[str(f) for f in files], **extra)
+            if args.confirm:
+                asked = receiver.wait(lambda e: e.get('event') == 'asked', f'file offer t{n}')
+                receiver.answer(asked, accept=True, files=files)
             expected = sum(f.stat().st_size for f in files)
             previous = 0
             while True:
@@ -146,6 +183,8 @@ def main():
                         raise SystemExit(f'send t{n} incomplete: {done}/{expected}')
                     break
             stored = receiver.wait(lambda e: e.get('event') == 'stored', 'stored')
+            if len(stored['names']) != len(files) or (args.confirm and stored['id'] != asked['id']):
+                raise SystemExit(f'Wrong stored file count or transfer id: {stored}')
             folder = Path(stored['folder'])
             for f, name in zip(files, stored['names']):
                 got = folder / name
@@ -153,13 +192,18 @@ def main():
                     raise SystemExit(f'{f.name}: stored {got} does not match')
             print(f'send t{n}: {", ".join(stored["names"])} arrived intact')
 
-        sender.do(do='send', id='t3', peer=target, urls=['https://example.com/nekodrop'])
+        urls = ['https://example.com/nekodrop']
+        sender.do(do='send', id='t3', peer=target, urls=urls)
+        if args.confirm:
+            asked = receiver.wait(lambda e: e.get('event') == 'asked', 'link offer')
+            receiver.answer(asked, accept=True, urls=urls)
+            receiver.wait(lambda e: e.get('event') == 'stored' and e.get('id') == asked['id'], 'link stored')
         sender.wait(lambda e: e.get('event') == 'send' and e.get('id') == 't3' and e.get('state') == 'sent', 'link sent')
         print('link sent')
         # Keep the sender and its discovery result. Replace the receiver at
         # the same endpoint with a namesake that has a different TLS identity.
         receiver.stop()
-        receiver = Engine(exe, 'replacement', ['--loopback', '--take-all', '--name', 'Loopback Receiver',
+        receiver = Engine(exe, 'replacement', ['--loopback', *receive_flags, '--name', 'Loopback Receiver',
                                                 '--port', str(PORT), '--outdir', str(inbox),
                                                 '--keys', str(work / 'keys-other')], work)
         ready = receiver.wait(lambda e: e.get('event') == 'receiving' and e.get('on'), 'replacement')
@@ -194,8 +238,14 @@ def main():
         asked = receiver.wait(lambda e: e.get('event') == 'asked', 'first request on replacement')
         if [f['name'] for f in asked['files']] != [big.name] or asked.get('links') or asked.get('icon'):
             raise SystemExit('replacement received an unexpected request')
+        if args.confirm:
+            receiver.answer(asked, accept=True, files=[big])
         sender.wait(lambda e: e.get('event') == 'send' and e.get('id') == 't7' and e.get('state') == 'sent',
                     'new selection sent')
+        stored = receiver.wait(lambda e: e.get('event') == 'stored' and e.get('id') == asked['id'],
+                               'replacement stored the new selection')
+        if len(stored['names']) != 1 or sha(Path(stored['folder']) / stored['names'][0]) != sha(big):
+            raise SystemExit('Replacement did not receive the approved file intact')
         print('fresh selection reached the replacement')
         ok = True
     finally:

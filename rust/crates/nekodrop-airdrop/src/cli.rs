@@ -23,6 +23,8 @@ use tokio::sync::{mpsc, watch};
 
 const LINK_POLL: Duration = Duration::from_secs(1);
 const BIND_RETRY: Duration = Duration::from_secs(5);
+const MT7921_ONLY: bool = option_env!("NEKODROP_MT7921_ONLY").is_some();
+const CONFIRM_REQUIRED: &str = "The personal build requires confirmation for incoming files";
 
 struct Args {
     name: String,
@@ -104,6 +106,7 @@ fn parse_args(raw_args: &[String]) -> Result<ParseOutcome, String> {
             "--name" => name = valid_name(&next_val("--name")?)?,
             "--model" => model = valid_model(&next_val("--model")?)?,
             "--outdir" => outdir = next_val("--outdir")?,
+            "--take-all" if MT7921_ONLY => return Err(CONFIRM_REQUIRED.into()),
             "--take-all" => ask = false,
             "--max-receive-percent" => {
                 let v: u64 = next_val("--max-receive-percent")?
@@ -126,8 +129,9 @@ fn parse_args(raw_args: &[String]) -> Result<ParseOutcome, String> {
             }
             "--trace" => trace = true,
             "-h" | "--help" => {
+                let take_all = if MT7921_ONLY { "" } else { " [--take-all]" };
                 println!(
-                    "Usage: nekodrop-airdrop [--name NAME] [--model MODEL] [--outdir DIR] [--take-all] [--max-receive-percent N] [--iface IFACE] [--port PORT] [--flags FLAGS] [--keys DIR] [--loopback] [--peer [ADDR]:PORT] [--trace]"
+                    "Usage: nekodrop-airdrop [--name NAME] [--model MODEL] [--outdir DIR]{take_all} [--max-receive-percent N] [--iface IFACE] [--port PORT] [--flags FLAGS] [--keys DIR] [--loopback] [--peer [ADDR]:PORT] [--trace]"
                 );
                 return Ok(ParseOutcome::Help);
             }
@@ -216,10 +220,11 @@ fn apply_set(cmd: &Map<String, Value>, settings: &Settings, events: &Events) {
                 }
             }
         }
-        if let Some(v) = cmd.get("ask") {
-            if let Some(b) = v.as_bool() {
-                s.ask = b;
+        if let Some(ask) = cmd.get("ask").and_then(Value::as_bool) {
+            if MT7921_ONLY && !ask {
+                refused.insert("ask".into(), Value::String(CONFIRM_REQUIRED.into()));
             }
+            s.ask = MT7921_ONLY || ask;
         }
         if let Some(v) = cmd.get("preserveTimestamps") {
             if let Some(b) = v.as_bool() {
@@ -234,6 +239,31 @@ fn apply_set(cmd: &Map<String, Value>, settings: &Settings, events: &Events) {
         fields.extend(m);
     }
     events.say("settings", Value::Object(fields));
+}
+
+#[test]
+fn mt7921_airdrop_checks_cli_and_live_confirmation_settings() {
+    let args = ["--outdir".into(), ".".into()];
+    assert!(matches!(parse_args(&args), Ok(ParseOutcome::Parsed(Args { ask: true, .. }))));
+    let mut args = args.to_vec();
+    args.push("--take-all".into());
+    if MT7921_ONLY {
+        assert!(matches!(parse_args(&args), Err(e) if e == CONFIRM_REQUIRED));
+    } else {
+        assert!(matches!(parse_args(&args), Ok(ParseOutcome::Parsed(Args { ask: false, .. }))));
+    }
+
+    let (incoming, output) = crate::engine::tests::incoming();
+    incoming.settings.lock().unwrap().ask = true;
+    let command = json!({"do":"set","ask":false,"preserveTimestamps":false});
+    apply_set(command.as_object().unwrap(), &incoming.settings, &incoming.events);
+    let state = incoming.settings.lock().unwrap();
+    assert_eq!(state.ask, MT7921_ONLY);
+    assert!(!state.preserve_timestamps);
+    let reply: Value = serde_json::from_slice(&output.lock().unwrap()).unwrap();
+    assert_eq!(reply["event"], "settings");
+    assert_eq!(reply["ask"], MT7921_ONLY);
+    assert_eq!(reply["refused"]["ask"].is_string(), MT7921_ONLY);
 }
 
 pub fn run_from_args(raw_args: Vec<String>) -> ExitCode {

@@ -706,7 +706,9 @@ impl Render for Ui {
             Settings => unreachable!(),
             Wifi => unreachable!(),
         };
-        let content = if self.page == Main {
+        let content = if self.page == Send && nekodrop_core::MT7921_ONLY {
+            self.mt7921_button(content, 0., cx)
+        } else if self.page == Main {
             let content=self.status_button(content,height,cx);
             let content=self.appearance_button(content,width,height,cx);
             self.quick_menu(self.receive_menu(content, height, w, cx), height, w, cx)

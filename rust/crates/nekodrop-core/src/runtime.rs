@@ -140,7 +140,10 @@ impl CoreRuntime {
         &self.paths
     }
 
-    pub fn new(paths: AppPaths, specs: Vec<ProtocolSpec>) -> Self {
+    pub fn new(paths: AppPaths, mut specs: Vec<ProtocolSpec>) -> Self {
+        if crate::MT7921_ONLY {
+            specs.retain(|s| s.name == "airdrop");
+        }
         let settings = SettingsRepository(paths.settings.clone());
         let mut hosts = Hosts {
             modules: load_enabled_modules(&paths.plugins.with_file_name("modules.json")),
@@ -286,6 +289,9 @@ impl CoreRuntime {
             return Ok(json!({"stopping":true}));
         }
         if method == "protocol.start" {
+            if crate::MT7921_ONLY && name != "airdrop" {
+                return Err("This build supports AirDrop only".into());
+            }
             if self.lan_only && name == "airdrop" {
                 return Err("AirDrop unavailable on this adapter".into());
             }
@@ -475,6 +481,9 @@ impl CoreRuntime {
     }
 
     pub fn desktop_settings(&self) -> io::Result<Value> {
+        if crate::MT7921_ONLY {
+            return Ok(serde_json::to_value(self.settings()?)?);
+        }
         Ok(Value::Object(self.settings.document()?))
     }
 
@@ -499,6 +508,9 @@ impl CoreRuntime {
     /// Prevent settings/reconciliation from relaunching the host before the
     /// installer has finished renaming the plugin directory.
     pub async fn begin_plugin_change(&self, ids: &[String]) -> Result<PluginChange<'_>, String> {
+        if crate::MT7921_ONLY {
+            return Err("Plugins are unavailable in the AirDrop-only build".into());
+        }
         let names: Vec<_> = ids.iter().map(|id| format!("plugin:{id}")).collect();
         let guard = {
             let mut h = self.hosts.lock().unwrap();

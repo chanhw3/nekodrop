@@ -50,6 +50,9 @@ fn rail_key(i: usize, apps: &apps::Registry) -> Option<String> {
 }
 
 fn rail_indices(apps: &apps::Registry, show_mcp: bool, saved: &mut Vec<String>) -> Vec<usize> {
+    if nekodrop_core::MT7921_ONLY {
+        return vec![0, 1]; // Home and general preferences. Radio is controlled on Home.
+    }
     let mut ids = (1..8).chain([9]).chain(apps.items().map(|(slot,_)|slot+1))
         .chain([8, WIFI+1]).collect::<Vec<_>>();
     // Migrate a 3.5.9 list of plugin IDs without moving them above built-ins.
@@ -481,6 +484,7 @@ impl Ui {
         }
     }
     pub(super) fn navigate(&mut self, to: Option<usize>, w: &mut Window, cx: &mut Context<Self>) {
+        let to = if nekodrop_core::MT7921_ONLY { to.map(|_| 0) } else { to };
         if self.nav.tab == to {
             return;
         }
@@ -874,7 +878,7 @@ impl Ui {
             let h = (step - 4.).clamp(18., 38.);
             let gap = ((rail_span_h - 8. - rows * step) / 3.).clamp(0., 12.);
             let rank_y = |rank: usize| {
-                if rank + 2 >= order.len() {
+                if !nekodrop_core::MT7921_ONLY && rank + 2 >= order.len() {
                     rail_height - 10. - (order.len() - rank) as f32 * step
                 } else {
                     50. + step * rank as f32 + if rank >= 5 { 2. * gap } else if rank > 0 { gap } else { 0. }
@@ -903,7 +907,7 @@ impl Ui {
                     .shape(Part::Progress, parts::ROUND)
                     .bg(rgb(TEAL)),
                 );
-            if gap >= 6. {
+            if gap >= 6. && !nekodrop_core::MT7921_ONLY {
                 for i in [1, 5, order.len()-2] {
                     bar = bar.child(
                         at(16., rank_y(i) - gap / 2. - 3., (rail - 32.).max(24.), 1.).bg(rgb(EDGE)),

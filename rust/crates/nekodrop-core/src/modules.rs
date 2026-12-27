@@ -98,7 +98,7 @@ impl EnabledModules {
 
     /// True when Clash TUN switching was turned on automatically for this user.
     pub fn clash_auto(&self) -> bool {
-        self.clash_auto
+        !crate::MT7921_ONLY && self.clash_auto
     }
 
     pub fn set_clash_auto(&mut self, on: bool) {
@@ -107,6 +107,9 @@ impl EnabledModules {
 
     /// True when `module` is listed in `modules.json` (or is a legacy module on an unmanaged install).
     pub fn listed(&self, module: &str) -> bool {
+        if crate::MT7921_ONLY && !crate::mt7921::allowed_module(module) {
+            return false;
+        }
         match &self.installed {
             None => !module.eq_ignore_ascii_case(Modules::APPLE_ID_PLUS),
             Some(set) => set.contains(&module.to_ascii_lowercase()),
@@ -115,7 +118,7 @@ impl EnabledModules {
 
     /// True when `module` is active (listed in `modules.json`, or `clash` via `clash_auto`).
     pub fn has(&self, module: &str) -> bool {
-        self.listed(module) || (module.eq_ignore_ascii_case(Modules::CLASH) && self.clash_auto)
+        self.listed(module) || (module.eq_ignore_ascii_case(Modules::CLASH) && self.clash_auto())
     }
 
     /// Installed device views, in [`Modules::VIEWS`] order.

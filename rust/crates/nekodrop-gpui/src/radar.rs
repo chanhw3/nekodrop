@@ -1,5 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::*;
+// The control always reflects the service snapshot. A scheduled handback
+// or a disconnected service must never look like a successful recovery.
+fn mt7921_control(wifi: &serde_json::Value) -> (&'static str, &'static str, Option<&'static str>) {
+    match (wifi["radio"].as_str(), wifi["modeChanging"] == true) {
+        (Some("error"), _) => ("Retry Wi-Fi", "重試還原 Wi-Fi", Some("stop")),
+        (Some("starting"), _) | (Some("off"), true) => ("Switching…", "切換中…", None),
+        (Some("on" | "ready"), true) => ("Restoring…", "還原中…", None),
+        (Some("on" | "ready"), false) => ("Return Wi-Fi", "還原 Wi-Fi", Some("stop")),
+        (Some("off"), false) => ("Start AirDrop", "啟動 AirDrop", Some("start-airdrop")),
+        _ => ("Service offline", "服務離線", None),
+    }
+}
+
+#[::core::prelude::v1::test]
+fn mt7921_requires_idle_service_to_start_and_allows_recovery_on_error() {
+    use serde_json::json;
+    assert_eq!(mt7921_control(&json!({"radio":"off"})).2, Some("start-airdrop"));
+    assert_eq!(mt7921_control(&json!({"radio":"error"})).2, Some("stop"));
+    assert_eq!(mt7921_control(&json!({"radio":"on"})).2, Some("stop"));
+    for wifi in [json!(null), json!({"radio":"off","modeChanging":true}), json!({"radio":"starting"})] {
+        assert!(mt7921_control(&wifi).2.is_none());
+    }
+}
+
 pub(super) fn disc(x: f32, y: f32, r: f32, c: u32) -> Div {
     at(x - r, y - r, r * 2., r * 2.).shape(Part::Dot, parts::ROUND).bg(rgb(c))
 }
@@ -855,9 +879,24 @@ impl Ui {
             return None;
         }
         let peers = &self.state.devices;
+        if nekodrop_core::MT7921_ONLY && self.state.wifi["radio"] == "off"
+            && self.state.wifi["modeChanging"] != true && !self.channels_closed()
+        {
+            let restored = self.state.wifi["detail"] == "MT7921 driver restored";
+            let (title, hint) = if restored && L::code().starts_with("zh") {
+                ("已還原 MT7921 原廠驅動程式", "下次傳輸請再次按「啟動 AirDrop」")
+            } else if restored {
+                ("Original MT7921 driver restored", "Click Start AirDrop for another transfer")
+            } else if L::code().starts_with("zh") {
+                ("按「啟動 AirDrop」開始", "傳輸時 Wi-Fi 會中斷，結束後自動還原")
+            } else {
+                ("Click Start AirDrop", "Wi-Fi pauses during AirDrop and returns afterward")
+            };
+            return Some((title.into(), hint.into(), SUB));
+        }
         // A transfer has its own ring and status on the peer. A second
         // banner would cover the top row and repeat the percentage.
-        if !peers.is_empty() {
+        if !peers.is_empty() && !(nekodrop_core::MT7921_ONLY && self.state.wifi["radio"] == "error") {
             return None;
         }
         if let Some(stored) = self.state.stored {
@@ -928,7 +967,26 @@ impl Ui {
         }
         None
     }
+    pub(super) fn mt7921_button(&self, root: Div, header_y: f32, cx: &mut Context<Self>) -> Div {
+        let (en, zh, action) = mt7921_control(&self.state.wifi);
+        let label = if L::code().starts_with("zh") { zh } else { en };
+        let color = if self.state.wifi["radio"] == "error" { RED } else { TEAL };
+        let entry = at(if skin::mac() { 190. } else { 146. }, header_y + 6., 126., 28.)
+            .shape(Part::Chip, 7.).bg(rgb(TINT))
+            .child(strong(center(63., 14., 122., label.to_owned(), 12., color)));
+        if let Some(command) = action {
+            root.child(click(entry, 2, cx, move |ui, _, _| {
+                ui.dispatch(live::Action::Service(serde_json::json!({"do":command})));
+            }))
+        } else {
+            root.child(entry)
+        }
+    }
+
     pub(super) fn status_button(&self,root:Div,height:f32,cx:&mut Context<Self>)->Div{
+        if nekodrop_core::MT7921_ONLY {
+            return self.mt7921_button(root, skin::layout().header_y(height), cx);
+        }
         let closed=self.channels_closed();
         let paused=!closed && self.state.airdrop_issue.is_some();
         let ready=!closed && !paused && (self.demo || self.state.online);

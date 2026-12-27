@@ -18,7 +18,8 @@ pub struct AppPaths {
 impl AppPaths {
     pub fn new(data: &Path, app: &Path) -> Self {
         Self {
-            settings: data.join("settings.json"),
+            // Keep edits and resets from changing preferences in the normal installation.
+            settings: data.join(if crate::MT7921_ONLY { "settings-mt7921.json" } else { "settings.json" }),
             history: data.join("history.json"),
             plugins: app.join("plugins"),
         }
@@ -90,6 +91,9 @@ impl SettingsRepository {
             }
         }
         settings.apply_legacy_rules();
+        if crate::MT7921_ONLY {
+            crate::mt7921::restrict(&mut settings);
+        }
         Ok(settings)
     }
 

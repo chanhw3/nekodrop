@@ -14,6 +14,7 @@ pub mod l10n;
 mod l10n_strings;
 pub mod media_and_folders;
 pub mod modules;
+mod mt7921;
 pub mod networking;
 pub mod persistence;
 pub mod platform_hooks;
@@ -34,6 +35,9 @@ mod transport;
 pub mod updater;
 pub mod xiaomi_account;
 pub mod xiaomi_pairing;
+
+/// Opt in at compile time only. A runtime environment variable cannot change editions.
+pub const MT7921_ONLY: bool = option_env!("NEKODROP_MT7921_ONLY").is_some();
 
 pub use platform_hooks::{
     ClashController, DpapiCipher, NoopClashController, NoopDpapiCipher, NoopPluginPlatformHooks,
