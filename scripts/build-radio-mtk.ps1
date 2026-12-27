@@ -2,6 +2,7 @@
 # mtkradio\) into build\mtkradio, and copies linux-firmware's MT7922/MT7921/MT7920 blobs
 # to build\mtkradio\firmware.
 # Links statically against the MSVC runtime (/MT); no other dependencies.
+param([switch]$Mt7921Only)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\toolchain.ps1"
 
@@ -20,6 +21,7 @@ $build = Join-Path $repo 'build\mtkradio'
 & $tools.CMake -S $src -B $build -G Ninja `
   "-DCMAKE_MAKE_PROGRAM=$($tools.Ninja)" `
   "-DCMAKE_CXX_COMPILER=$($tools.Cl)" `
+  "-DNEKODROP_MT7921_ONLY:BOOL=$($Mt7921Only.IsPresent)" `
   -DCMAKE_BUILD_TYPE=Release
 if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
 

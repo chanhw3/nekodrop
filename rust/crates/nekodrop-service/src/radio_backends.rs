@@ -617,6 +617,12 @@ pub fn build_radio_launch_with_width(start: &RadioStart, width: i32) -> RadioLau
             }
         }
         ChipKind::Mt7902 | ChipKind::Mt7925 | ChipKind::Mt7927 | ChipKind::Mt792x => {
+            if crate::MT7921_ONLY && chip == ChipKind::Mt792x {
+                if let Some(id) = adapted.instance_id.as_deref().filter(|id| !id.is_empty()) {
+                    args.push("--instance".into());
+                    args.push(id.to_owned());
+                }
+            }
             if chip == ChipKind::Mt7925 {
                 args.push("--mt7925".to_string());
                 awdl_he80_follows_radio = true;
@@ -738,6 +744,17 @@ mod tests {
         manual_profile, match_active, profiles_from_radio_plugin, RadioBusKind,
     };
     use nekodrop_contracts::radio_manifest::RadioPluginManifest;
+
+    #[test]
+    fn mt7921_radio_targets_the_recorded_adapter() {
+        let instance = r"PCI\VEN_14C3&DEV_7961&SUBSYS_000114C3\4&1";
+        let mut start = RadioStart::new(match_active(instance).unwrap(), 44);
+        start.instance_id = Some(instance.to_owned());
+        let launch = build_radio_launch(&start);
+        assert_eq!(launch.args.windows(2).any(|pair| {
+            pair[0] == "--instance" && pair[1] == instance
+        }), crate::MT7921_ONLY);
+    }
 
     #[test]
     fn manual_width_respects_backend_and_band() {

@@ -24,6 +24,17 @@ struct Owner {
     instance: String,
     hardware: String,
     vendor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original: Option<Original>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Original {
+    sha256: String,
+    provider: String,
+    service: String,
+    radio: Option<bool>,
+    connected: bool,
 }
 
 fn folder(base: &Path, instance: &str) -> PathBuf {
@@ -84,7 +95,19 @@ pub fn prepare(base: &Path, c: &card::CardInfo) -> io::Result<()> {
     if vendor_path(&vendor, Path::new("")).is_none() || c.instance_id.is_empty() || c.hardware_id.is_empty() {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    let original = if crate::MT7921_ONLY {
+        preflight_mt7921(base, c)?;
+        let id = c.network_interface_id.ok_or(io::ErrorKind::NotConnected)?;
+        Some(Original {
+            sha256: original_hash(c, Path::new(&c.inf_path))?,
+            provider: c.provider.clone(),
+            service: c.service.clone(),
+            radio: crate::wlan::software_radio_enabled(id),
+            connected: crate::wlan::is_connected(id),
+        })
+    } else { None };
     for f in ["owner.json", "advanced.json", "wlan-ipv4.json"] {
+        if crate::MT7921_ONLY && f == "owner.json" { continue; }
         let p = dir.join(f);
         storage::check(&p)?;
         if p.exists() { fs::remove_file(p)?; }
@@ -95,8 +118,156 @@ pub fn prepare(base: &Path, c: &card::CardInfo) -> io::Result<()> {
             tracing::warn!("could not snapshot advanced Wi-Fi settings: {e}");
         }
     }
-    let owner = Owner { instance: c.instance_id.clone(), hardware: c.hardware_id.clone(), vendor };
+    if let Some(saved) = &original {
+        // Properties are collected out of process. Windows Update could have
+        // replaced the driver while the snapshot was being written.
+        if card::find(Some(&c.instance_id)).as_ref() != Some(c)
+            || original_hash(c, Path::new(&c.inf_path))? != saved.sha256
+        {
+            return Err(io::Error::other("MT7921 driver changed during backup"));
+        }
+    }
+    let owner = Owner { instance: c.instance_id.clone(), hardware: c.hardware_id.clone(), vendor, original };
     storage::atomic(&dir.join("owner.json"), &serde_json::to_vec(&owner)?)
+}
+
+fn original_hash(c: &card::CardInfo, path: &Path) -> io::Result<String> {
+    storage::check(path)?;
+    let bytes = fs::read(path)?;
+    if !card::vendor_inf_matches(&bytes, &c.profile) {
+        return Err(io::Error::other("the original INF does not match this MT7921 network adapter"));
+    }
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+fn validate_vendor(c: &card::CardInfo, inf: &str) -> bool {
+    card::is_mt7921(&c.instance_id)
+        && c.profile.hardware_id().eq_ignore_ascii_case(&c.hardware_id)
+        && crate::card_catalog::is_vendor_provider_match(&c.profile, &c.provider)
+        && card::vendor_driver_started(Some(c), &c.instance_id, inf)
+        && c.inf_path.eq_ignore_ascii_case(inf)
+        && c.network_interface_id.is_some()
+}
+
+fn system_inf(name: &str) -> io::Result<PathBuf> {
+    let windows = std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?;
+    vendor_path(name, Path::new(&windows)).ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+// A replacement adapter with the same model must not mask a pending
+// handoff for a different or missing PnP instance, including a damaged marker.
+pub fn ensure_no_pending(base: &Path) -> io::Result<()> {
+    storage::check(base)?;
+    for entry in fs::read_dir(base)? {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().to_ascii_lowercase().starts_with("handoff-") {
+            continue;
+        }
+        storage::check(&entry.path())?;
+        let marker = entry.path().join("owner.json");
+        storage::check(&marker)?;
+        if marker.try_exists()? {
+            return Err(io::Error::other("unfinished Wi-Fi handback; preserve the recovery files"));
+        }
+    }
+    Ok(())
+}
+
+pub fn preflight_mt7921(base: &Path, c: &card::CardInfo) -> io::Result<()> {
+    ensure_no_pending(base)?;
+    let name = Path::new(&c.inf_path).file_name().and_then(|s| s.to_str())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let path = system_inf(name)?;
+    let current = card::find(Some(&c.instance_id)).ok_or(io::ErrorKind::NotFound)?;
+    if !validate_vendor(c, &path.to_string_lossy()) || current != *c
+        || !crate::wlan::interfaces().iter().any(|(id, _)| Some(*id) == c.network_interface_id)
+    {
+        return Err(io::Error::other("MT7921 requires a running Windows WLAN adapter with its original vendor driver"));
+    }
+    original_hash(c, &path)?;
+    Ok(())
+}
+
+fn matches_original(o: &Owner, c: &card::CardInfo, inf: &str) -> bool {
+    matches_owner(o, c) && o.original.as_ref().is_some_and(|original| {
+        !card::bound_to_proxy(c)
+            && !original.service.is_empty()
+            && c.service.eq_ignore_ascii_case(&original.service)
+            && c.provider.eq_ignore_ascii_case(&original.provider)
+            && crate::card_catalog::is_vendor_provider_match(&c.profile, &c.provider)
+            && c.inf_path.eq_ignore_ascii_case(inf)
+    })
+}
+
+// Always use the per-instance marker, including after a crash. A newer matching
+// driver, a shared WUDFRd service name or the global service.json cannot identify
+// the driver that owned this particular adapter before the transfer.
+// True only after successful verification and removal of a recorded handoff.
+pub fn return_mt7921(base: &Path, c: &card::CardInfo, preferred: &str) -> io::Result<bool> {
+    let dir = folder(base, &c.instance_id);
+    storage::check(&dir)?;
+    let current = || card::find(Some(&c.instance_id))
+        .ok_or_else(|| io::Error::other("the recorded MT7921 is no longer present"));
+    let device = current()?;
+    if !card::is_mt7921(&device.instance_id) || !device.hardware_id.eq_ignore_ascii_case(&c.hardware_id) {
+        return Err(io::Error::other("adapter changed during handback"));
+    }
+    let marker = dir.join("owner.json");
+    storage::check(&marker)?;
+    if !marker.try_exists()? && !card::bound_to_proxy(c) && !card::bound_to_proxy(&device) {
+        // Idle boot, or failure before a handoff was prepared. Do not write settings.
+        return Ok(false);
+    }
+    let owner = read_owner(&dir)?;
+    let original = owner.original.as_ref().ok_or_else(|| io::Error::other("missing original MT7921 driver record"))?;
+    let path = system_inf(&owner.vendor)?;
+    let inf = path.to_string_lossy();
+    if !matches_owner(&owner, &device) || original_hash(&device, &path)? != original.sha256 {
+        return Err(io::Error::other("MT7921 identity or original INF changed; refusing to guess a replacement"));
+    }
+    if owned_proxy(&owner, &device) {
+        card::bind_instance(&owner.instance, &inf, None).map_err(io::Error::other)?;
+    } else if !matches_original(&owner, &device, &inf) {
+        return Err(io::Error::other("unknown MT7921 driver; cannot safely hand it back"));
+    }
+
+    let start = Instant::now();
+    let mut restarted = false;
+    loop {
+        if let Ok(now) = current() {
+            if matches_original(&owner, &now, &inf) {
+                if validate_vendor(&now, &inf) { break; }
+                if now.problem == 10 && !restarted {
+                    restarted = true;
+                    card::restart(&owner.instance).map_err(io::Error::other)?;
+                }
+            }
+        }
+        if start.elapsed() >= Duration::from_secs(20) {
+            return Err(io::Error::other("original MT7921 driver did not start; recovery record retained"));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    let cancel = || start.elapsed() >= Duration::from_secs(90);
+    if !wlan_backup::restore_and_connect(base, &owner.instance, preferred, "", original.radio,
+        original.connected, &cancel)
+    {
+        return Err(io::Error::other("MT7921 driver restored but WLAN recovery is incomplete"));
+    }
+    if !wlan_wake::restore(base, &owner.instance, &wlan_wake::Cim, &cancel) {
+        return Err(io::Error::other("MT7921 wake settings not restored; recovery record retained"));
+    }
+    let final_card = current()?;
+    let id = final_card.network_interface_id.ok_or(io::ErrorKind::NotConnected)?;
+    if !validate_vendor(&final_card, &inf) || !matches_original(&owner, &final_card, &inf)
+        || original_hash(&final_card, &path)? != original.sha256
+        || !crate::wlan::interfaces().iter().any(|(i, _)| *i == id)
+        || original.radio.is_some_and(|on| crate::wlan::software_radio_enabled(id) != Some(on))
+    {
+        return Err(io::Error::other("could not confirm the original Windows driver and WLAN interface"));
+    }
+    fs::remove_file(marker)?;
+    Ok(true)
 }
 
 pub fn vendor_for(base: &Path, c: &card::CardInfo) -> Option<PathBuf> {
@@ -159,18 +330,46 @@ fn stopped() -> bool {
 }
 
 fn eligible(owner: &Owner, c: &card::CardInfo, service_stopped: bool) -> bool {
+    service_stopped && owned_proxy(owner, c)
+}
+
+fn owned_proxy(owner: &Owner, c: &card::CardInfo) -> bool {
     // WUDFRd and WinUSB are shared by unrelated drivers. A service
     // name alone is not proof of ownership for unattended recovery.
-    service_stopped && matches_owner(owner, c)
+    matches_owner(owner, c)
         && !c.provider.is_empty()
         && c.provider.eq_ignore_ascii_case(&c.profile.proxy_provider)
         && card::bound_to_our_proxy(c)
 }
 
+// Both CLI recovery routes hold the same exclusive lease as the service.
+pub fn recover_stopped_mt7921(base: &Path) -> io::Result<()> {
+    let c = card::find(None)
+        .ok_or_else(|| io::Error::other("MT7921 missing or ambiguous; no adapter changed"))?;
+    if !stopped() {
+        return Err(io::Error::other("cannot confirm NekoDropService is stopped"));
+    }
+    return_mt7921(base, &c, "")?;
+    let current = card::find(Some(&c.instance_id))
+        .ok_or_else(|| io::Error::other("MT7921 missing after recovery"))?;
+    preflight_mt7921(base, &current)
+}
+
 pub fn boot(base: &Path) -> io::Result<()> {
-    if !stopped() { return Ok(()); }
+    if !stopped() {
+        // Automatic services ordinarily own the radio when this task runs.
+        // A pending marker must not silently count as successful recovery.
+        return if crate::MT7921_ONLY { ensure_no_pending(base) } else { Ok(()) };
+    }
     let _guard = lease(base, Duration::ZERO)?;
     let log = crate::service_log::ServiceLog::open(base.to_owned());
+    if crate::MT7921_ONLY {
+        let result = recover_stopped_mt7921(base).inspect_err(|e| {
+            log.line(&format!("MT7921 boot recovery failed: {e}"));
+        });
+        log.close();
+        return result;
+    }
     let mut failures = 0;
     for entry in fs::read_dir(base)? {
         let entry = entry?;
@@ -234,10 +433,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mt7921_unresolved_marker_blocks_takeover_and_uninstall() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path();
+        let dir = folder(base, r"PCI\VEN_14C3&DEV_7961\missing");
+        fs::create_dir(&dir).unwrap();
+        ensure_no_pending(base).unwrap();
+        fs::write(dir.join("owner.json"), b"damaged").unwrap();
+        assert!(ensure_no_pending(base).is_err());
+        assert!(dir.join("owner.json").exists());
+    }
+
+    #[test]
+    fn mt7921_requires_exact_pci_id_instance_and_vendor_driver() {
+        for wrong in [r"PCI\VEN_14C3&DEV_79610", r"PCI\VEN_14C3&DEV_7922",
+            r"PCI\VEN_8086&DEV_7961", r"USB\VID_14C3&PID_7961"] {
+            assert!(!card::is_mt7921(wrong), "{wrong}");
+        }
+        for dev in ["7961", "0608"] {
+            let hw = format!(r"PCI\VEN_14C3&DEV_{dev}");
+            let inf = r"C:\Windows\INF\oem14.inf";
+            let raw = format!("[Version]\r\nClass = Net\r\n[Devices]\r\n%nic%=Install,{hw}&SUBSYS_01234567\r\n");
+            let mut c = card::CardInfo {
+                instance_id: format!(r"{hw}\1"), hardware_id: hw.clone(),
+                service: "mtkwlex".into(), inf_path: inf.into(),
+                profile: crate::card_catalog::match_active(&hw).unwrap(),
+                provider: "MediaTek, Inc.".into(), problem: 0, started: true,
+                network_interface_id: Some(uuid::Uuid::new_v4()),
+            };
+            assert!(card::vendor_inf_matches(raw.as_bytes(), &c.profile));
+            assert!(!card::vendor_inf_matches(raw.replace("Net", "WinAwdlRadio").as_bytes(), &c.profile));
+            let owner = Owner {
+                instance: c.instance_id.clone(), hardware: hw.clone(), vendor: "oem14.inf".into(),
+                original: Some(Original {
+                    service: c.service.clone(), provider: c.provider.clone(),
+                    sha256: hex::encode(Sha256::digest(raw.as_bytes())), radio: Some(true), connected: true,
+                }),
+            };
+            assert!(matches_original(&owner, &c, inf) && validate_vendor(&c, inf));
+            assert!(!matches_original(&owner, &c, r"C:\Windows\INF\oem15.inf"));
+            c.problem = 10;
+            assert!(!validate_vendor(&c, inf));
+            c.problem = 0;
+            c.instance_id = format!(r"{hw}\2");
+            assert!(!matches_original(&owner, &c, inf));
+            c.instance_id = owner.instance.clone();
+            c.provider = c.profile.proxy_provider.clone();
+            assert!(!matches_original(&owner, &c, inf));
+            assert!(!validate_vendor(&c, inf));
+        }
+    }
+
+    #[test]
     fn boot_recovery_requires_matching_proxy_and_stopped_service() {
         let hw = r"PCI\VEN_8086&DEV_7E40";
         let profile = crate::card_catalog::match_active(hw).unwrap();
-        let o = Owner { instance: format!(r"{hw}\1"), hardware: hw.into(), vendor: "oem12.inf".into() };
+        let o = Owner { instance: format!(r"{hw}\1"), hardware: hw.into(), vendor: "oem12.inf".into(), original: None };
         let mut c = card::CardInfo {
             instance_id: o.instance.clone(), hardware_id: hw.into(), service: String::new(),
             provider: profile.proxy_provider.clone(), profile, problem: 0, inf_path: "oem72.inf".into(),

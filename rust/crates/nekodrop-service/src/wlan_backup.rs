@@ -336,6 +336,9 @@ pub fn restore(
         std::thread::sleep(Duration::from_secs(2));
         candidates = retry
     }
+    if crate::MT7921_ONLY && failed {
+        return Err(io::Error::other("one or more WLAN profiles could not be restored"));
+    }
     if !failed && !cancel() {
         secure_dir(&base.join("wlan-backup"))?;
         secure_dir(&dir)?;
@@ -389,11 +392,13 @@ pub fn restore_and_connect(
                 }
                 if let Err(e) = restore(base, id, instance, Some((hardware_mac, preferred)), cancel)
                 {
-                    tracing::warn!("WLAN restore: {e}")
+                    tracing::warn!("WLAN restore: {e}");
+                    if crate::MT7921_ONLY { return false; }
                 }
                 if cancel() {
                     return false;
                 }
+                if crate::MT7921_ONLY && !radio_ok { return false; }
                 if !radio_ok
                     || !reconnect
                     || ipv4_ready(id)

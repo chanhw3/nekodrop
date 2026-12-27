@@ -44,6 +44,21 @@ pub struct CardInfo {
     pub started: bool,
 }
 
+pub fn is_mt7921(id: &str) -> bool {
+    card_catalog::try_parse_pci_id(id).is_some_and(|(vendor, device)| {
+        vendor == "14C3" && matches!(device.as_str(), "7961" | "0608")
+    })
+}
+
+pub fn vendor_inf_matches(raw: &[u8], profile: &AdapterProfile) -> bool {
+    let candidate = InfCandidate {
+        path: "original.inf".into(),
+        text: decode_inf_bytes(raw),
+        written: SystemTime::UNIX_EPOCH,
+    };
+    !pick_vendor_inf(&[candidate], profile).is_empty()
+}
+
 /// A PCI or USB device that may be a Wi-Fi card, for manual selection in Settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardCandidate {
@@ -370,6 +385,9 @@ pub fn bind_instance(
     inf: &str,
     timeout: Option<Duration>,
 ) -> Result<(), CardError> {
+    if crate::MT7921_ONLY && !is_mt7921(instance_id) {
+        return Err(CardError::Bind { message: "not an MT7921 device".into(), code: None });
+    }
     let inst = instance_id.to_string();
     let inf_owned = inf.to_string();
     let wait = timeout.unwrap_or_else(|| Duration::from_secs(45));
@@ -380,6 +398,9 @@ pub fn bind_instance(
 
 /// Restarts the card through `pnputil.exe /restart-device <instance_id>`.
 pub fn restart(instance_id: &str) -> Result<bool, CardError> {
+    if crate::MT7921_ONLY && !is_mt7921(instance_id) {
+        return Err(CardError::Restart("not an MT7921 device".into()));
+    }
     restart_platform(instance_id)
 }
 
@@ -948,13 +969,14 @@ mod platform {
         // is scanned instead of stopping at the first automatic match, the card may
         // be one a profile (a radio plugin included) matches, and composite USB
         // adapters are redirected to their WLAN function the same way pass 2 does.
-        if instance_id.is_none() && !manual_sel.hardware_id.is_empty() {
+        if !crate::MT7921_ONLY && instance_id.is_none() && !manual_sel.hardware_id.is_empty() {
             if let Some(found) = find_by_manual(&manual_sel, plugins) {
                 return Some(found);
             }
         }
 
         for bus in ["PCI", "USB"] {
+            if crate::MT7921_ONLY && bus != "PCI" { break; }
             let bus_w = to_wide(bus);
             let set = unsafe {
                 SetupDiGetClassDevsW(
@@ -982,6 +1004,7 @@ mod platform {
                 idx += 1;
 
                 let id = dev_instance_id(set, &mut data);
+                if crate::MT7921_ONLY && !is_mt7921(&id) { continue; }
                 if let Some(target) = instance_id {
                     if !id.eq_ignore_ascii_case(target) {
                         continue;
@@ -994,6 +1017,18 @@ mod platform {
                 // WinUSB package binds the MI_02 function, and Find(Some(MI_02))
                 // is how the service waits for that bind to start.
                 if instance_id.is_none() && is_usb_interface_child(&id) {
+                    continue;
+                }
+                if crate::MT7921_ONLY {
+                    // Never pick a different card by enumeration order or load a plugin.
+                    // Reject ambiguous systems until the requested instance is known.
+                    if found.is_some() {
+                        unsafe { SetupDiDestroyDeviceInfoList(set); }
+                        return None;
+                    }
+                    if let Some(profile) = match_active(&id) {
+                        found = Some(describe(set, &mut data, id, profile));
+                    }
                     continue;
                 }
                 if let Some(profile) =
@@ -1358,6 +1393,9 @@ mod platform {
         )
         .replace(['\r', '\n'], " ");
 
+        if crate::MT7921_ONLY {
+            return Err(CardError::Restart(format!("device restart failed: {}", text.trim())));
+        }
         // A card wedged in Code 10 (e.g. MT7922/RZ616 after repeated firmware start
         // failures, #598) can reject /restart-device but recover cleanly when the
         // devnode is removed (keeping drivers installed) and re-enumerated.

@@ -2126,6 +2126,7 @@ pub fn selftest() {
     manual_join();
     rtl_fragmented_dma();
     retry_and_cancel();
+    mt7921_ignores_stale_mode_and_releases_after_last_transfer_despite_keepalives();
     control_contract()
 }
 
@@ -2247,4 +2248,70 @@ fn category_retries_failed_reset_with_a_limit() {
         expected[0] = true;
         assert_eq!(h.state().categories, expected);
     }
+}
+
+#[cfg_attr(test, test)]
+fn mt7921_ignores_stale_mode_and_releases_after_last_transfer_despite_keepalives() {
+    let mut config = ServiceConfig {
+        mode: NetMode::Dedicated,
+        manual_card: r"PCI\VEN_8086&DEV_2725".into(),
+        station_tap_id: Some(Uuid::new_v4()),
+        ..Default::default()
+    };
+    restrict_mt7921(&mut config);
+    assert_eq!(config.mode, NetMode::Off);
+    assert!(config.manual_card.is_empty() && config.station_tap_id.is_none());
+    let profile = crate::card_catalog::match_active(r"PCI\VEN_14C3&DEV_7961").unwrap();
+    let hw = Arc::new(MockHardwareBackend::with_profile(profile));
+    let s = Supervisor::with_backend(config, &RadioPluginHost::default(), hw.clone());
+    s.lock().rt.mt7921_only = true;
+    let t = Instant::now();
+    s.boot();
+    s.tick(t);
+    assert_eq!(s.snapshot()["detail"], "");
+    // The very first command on a newly booted service must be sufficient.
+    s.dispatch(1, &json!({"do":"start-airdrop"}), t);
+    s.tick(t);
+    assert!(hw.state().proxy);
+    s.dispatch(1, &json!({"do":"stop"}), t);
+    s.dispatch(1, &json!({"do":"start-airdrop"}), t);
+    s.tick(t);
+    assert_eq!(s.state(), RadioState::Off);
+    assert!(!hw.state().proxy);
+    for mode in ["dedicated", "concurrent"] {
+        s.dispatch(1, &json!({"do":"mode","mode":mode}), t);
+        s.dispatch(1, &json!({"do":"wake"}), t);
+        s.tick(t);
+        assert_eq!(s.state(), RadioState::Off);
+        assert!(!hw.state().proxy);
+    }
+    s.dispatch(1, &json!({"do":"client-quit"}), t);
+    s.dispatch(1, &json!({"do":"client-open"}), t);
+    assert!(!s.lock().config.paused_after_quit);
+    s.dispatch(1, &json!({"do":"start-airdrop"}), t);
+    assert_eq!(s.lock().config.mode, NetMode::OnDemand);
+    assert!(s.lock().mode_changing);
+    s.tick(t);
+    hw.line(r#"{"v":1,"event":"ready","channel":149}"#);
+    s.tick(t);
+    assert!(hw.state().proxy);
+    assert_eq!(s.state(), RadioState::On);
+    s.dispatch(1, &json!({"do":"transfer-done"}), t);
+    s.dispatch(1, &json!({"do":"wake"}), t + sec(1));
+    assert!(s.lock().rt.quick.is_none());
+    s.dispatch(1, &json!({"do":"transfer-done"}), t + sec(1));
+    s.dispatch(1, &json!({"do":"wake","fromBle":true,"retry":true}), t + sec(2));
+    s.dispatch(1, &json!({"do":"touch"}), t + sec(2));
+    s.dispatch(1, &json!({"do":"panel-visible","on":true}), t + sec(3));
+    s.dispatch(1, &json!({"do":"quick-release-ondemand","on":false}), t + sec(4));
+    s.tick(t + sec(4));
+    assert!(hw.state().proxy);
+    s.tick(t + sec(6));
+    assert!(!hw.state().proxy);
+    assert_eq!(s.state(), RadioState::Off);
+    assert_eq!(s.snapshot()["detail"], "MT7921 driver restored");
+    hw.ordered(&["backup", "proxy", "vendor", "restore-wlan"]);
+    s.dispatch(1, &json!({"do":"wake","fromBle":true,"retry":true}), t + sec(150));
+    s.tick(t + sec(150));
+    assert!(!hw.state().proxy);
 }

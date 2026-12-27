@@ -116,6 +116,8 @@ impl SupervisorInner {
         self.state = RadioState::Error;
         self.detail = detail;
         self.mode_changing = false;
+        // Release immediately on failure instead of retaining a borrowed adapter for retries.
+        if self.rt.mt7921_only { self.rt.hold = true; }
         if self.rt.hold || self.rt.retries >= 5 {
             if !self.rt.hold {
                 if self.detail.to_ascii_lowercase().contains("dma")
@@ -305,7 +307,7 @@ impl SupervisorInner {
             self.scanning = false;
             self.rt.rows.clear()
         }
-        if !self.visible_panels.is_empty() {
+        if !self.rt.mt7921_only && !self.visible_panels.is_empty() {
             self.last_use = now
         }
         let quick = self.config.quick_release_ondemand && self.rt.quick.is_some_and(|t| now >= t);
@@ -822,6 +824,10 @@ impl Supervisor {
             let mut s = self.lock();
             if s.rt.epoch == epoch {
                 if work == Some(Work::Return) {
+                    if s.rt.mt7921_only {
+                        s.rt.hold = true;
+                        s.rt.resume = false;
+                    }
                     s.rt.proxy_ready = false;
                     s.state = RadioState::Error;
                     s.rt.stopping = false;

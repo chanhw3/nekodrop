@@ -87,7 +87,8 @@ public:
   using TxStatusHandler = std::function<void(unsigned token, bool acked, unsigned tries)>;
   using StopCheck = std::function<bool()>;
 
-  explicit MtkDevice(Logger log) : _log(std::move(log)) {}
+  explicit MtkDevice(Logger log, std::string instance = {})
+      : _log(std::move(log)), _instance(std::move(instance)) {}
   ~MtkDevice();
 
   void set_tx_status_handler(TxStatusHandler h) { _on_tx_status = std::move(h); }
@@ -301,6 +302,7 @@ private:
   };
 
   Logger _log;
+  std::string _instance;
   TxStatusHandler _on_tx_status;
   StopCheck _stopping;
   DmaPool32 _dma;

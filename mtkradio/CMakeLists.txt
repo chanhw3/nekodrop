@@ -23,6 +23,10 @@ add_executable(nekodrop-radio-mtk
 )
 target_include_directories(nekodrop-radio-mtk PRIVATE src)
 target_compile_definitions(nekodrop-radio-mtk PRIVATE ${MTK_DEFS})
+option(NEKODROP_MT7921_ONLY "Require the selected MT7921 device instance" OFF)
+if(NEKODROP_MT7921_ONLY)
+  target_compile_definitions(nekodrop-radio-mtk PRIVATE NEKODROP_MT7921_ONLY=1)
+endif()
 target_compile_options(nekodrop-radio-mtk PRIVATE ${MTK_OPTS})
 target_link_libraries(nekodrop-radio-mtk PRIVATE radiocommon_sta winmm advapi32)
 

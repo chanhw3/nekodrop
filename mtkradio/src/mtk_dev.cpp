@@ -477,7 +477,16 @@ bool MtkDevice::wfsys_reset(std::string &error) {
 
 bool MtkDevice::probe(std::string &error) {
   if (!_proxy.is_open()) {
-    if (!_proxy.open(error)) return false;
+#ifdef NEKODROP_MT7921_ONLY
+    // Never let a missing adapter redirect register access to another proxy.
+    if (_instance.empty() || !_proxy.open(error, PCI_VENDOR_MEDIATEK, 0, _instance) ||
+        (_proxy.device() != 0x7961 && _proxy.device() != 0x0608)) {
+      error = "the selected MT7921 register proxy is unavailable";
+      return false;
+    }
+#else
+    if (!_proxy.open(error, 0, 0, _instance)) return false;
+#endif
   }
 
   log("regproxy opened: PCI " + hex32((_proxy.vendor() << 16) | _proxy.device()) +

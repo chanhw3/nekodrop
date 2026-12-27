@@ -88,6 +88,7 @@ pub struct Output {
 }
 /// Blocking operations run on the serialized supervisor worker, outside the state lock.
 pub trait HardwareBackend: Send + Sync {
+    fn mt7921_data(&self) -> Option<&std::path::Path> { None }
     fn initialize(&self) -> Result<()>;
     fn background(&self, job: Box<dyn FnOnce() + Send>) -> Option<std::thread::JoinHandle<()>>;
     fn bind_pending(&self, c: &CardInfo) -> bool;
@@ -157,6 +158,7 @@ enum Work {
     Switch(bool),
 }
 struct SupervisorRuntime {
+    mt7921_only: bool,
     category: category::State,
     epoch: u64,
     generation: u64,
@@ -235,6 +237,7 @@ struct SupervisorRuntime {
 impl SupervisorRuntime {
     fn new(known: KnownNetworks, now: Instant) -> Self {
         Self {
+            mt7921_only: false,
             epoch: 0,
             category: Default::default(),
             generation: 0,
@@ -520,6 +523,16 @@ impl SupervisorInner {
     }
 }
 
+pub(crate) fn restrict_mt7921(config: &mut ServiceConfig) {
+    // A stale configuration must never authorize taking the card on startup.
+    config.mode = NetMode::Off;
+    config.quick_release_ondemand = true;
+    config.station_tap_id = None;
+    config.manual_card.clear();
+    config.manual_model.clear();
+    config.allow_unsigned_local_radio_plugins = false;
+}
+
 pub struct SupervisorInner {
     // Runtime overlay, never serialized to ServiceConfig. Only the owning
     // control connection can end a trial before the watchdog deadline.
@@ -679,12 +692,20 @@ impl Supervisor {
         hw: Arc<dyn HardwareBackend>,
     ) -> Self {
         let mut profiles = builtin_profiles();
-        profiles.extend(plugin_host.all_profiles());
         let now = Instant::now();
+        let mut config = config;
+        let mut rt = SupervisorRuntime::new(hw.known(), now);
+        if hw.mt7921_data().is_some() {
+            rt.mt7921_only = true;
+            restrict_mt7921(&mut config);
+            profiles.retain(|p| card::is_mt7921(&p.hardware_id()));
+        } else {
+            profiles.extend(plugin_host.all_profiles());
+        }
         let inner = SupervisorInner {
             trial: None,
             next_trial: None,
-            rt: SupervisorRuntime::new(hw.known(), now),
+            rt,
             config,
             state: RadioState::Off,
             mode_changing: false,
@@ -842,7 +863,11 @@ impl Supervisor {
     }
     pub fn dump(plugin_host: &RadioPluginHost) -> Value {
         let mut profiles = builtin_profiles();
-        profiles.extend(plugin_host.all_profiles());
+        if crate::MT7921_ONLY {
+            profiles.retain(|p| card::is_mt7921(&p.hardware_id()));
+        } else {
+            profiles.extend(plugin_host.all_profiles());
+        }
         json!({"event":"cards","cards":profiles.iter().map(|p|json!({"hardwareId":p.hardware_id(),"vendor":p.vendor_name,"family":p.family_name,"concurrent":p.capabilities.supports_concurrent_wifi,"pluginId":p.plugin_id})).collect::<Vec<_>>()})
     }
     pub fn handle_command(&self, id: u64, cmd: &Value) -> Vec<Value> {
@@ -851,6 +876,14 @@ impl Supervisor {
     fn dispatch(&self, id: u64, cmd: &Value, now: Instant) -> Vec<Value> {
         let action = cmd["do"].as_str().unwrap_or("");
         let mut replies = vec![];
+        if self.hw.mt7921_data().is_some() {
+            if action == "card-manual" {
+                return vec![json!({"event":"card-manual","error":"MT7921 only"})];
+            }
+            if action == "cards" {
+                return vec![json!({"event":"cards","candidates":[],"models":[]})];
+            }
+        }
         if action == "cards" {
             return vec![
                 json!({"event":"cards","candidates":self.hw.candidates().iter().map(|c|json!({"hw":c.hardware_id,"name":c.name,"recognized":c.recognized})).collect::<Vec<_>>(),"models":manual_models().iter().map(|m|json!({"key":m.key,"name":m.name,"vendor":m.vendor_id})).collect::<Vec<_>>()}),
@@ -989,10 +1022,27 @@ impl Supervisor {
                     return replies;
                 }
             }
-            "stop" => s.stop(),
+            "start-airdrop" if s.rt.mt7921_only => {
+                // One command owns both mode selection and wake. A separate mode
+                // command can queue a hand-back that swallows the following wake.
+                if s.mode_changing || s.rt.stopping || s.state != RadioState::Off
+                    || s.config.paused_after_quit || !s.radio_holds.is_empty()
+                {
+                    return vec![s.snapshot()];
+                }
+                s.config.mode = NetMode::OnDemand;
+                s.detail.clear();
+                s.last_use = now;
+                s.start(false);
+            }
+            "stop" => {
+                // An explicit return may retry a previous failed hand-back.
+                if s.rt.mt7921_only && !s.rt.stopping { s.rt.hold = false; }
+                s.stop()
+            }
             "touch" => {
                 s.last_use = now;
-                s.rt.quick = None;
+                if !s.rt.mt7921_only { s.rt.quick = None; }
                 return replies;
             }
             "transfer-done" => {
@@ -1000,7 +1050,9 @@ impl Supervisor {
                     && s.state == RadioState::On
                     && s.config.quick_release_ondemand
                 {
-                    s.rt.quick = Some(now + Duration::from_secs(5))
+                    if !s.rt.mt7921_only || s.rt.quick.is_none() {
+                        s.rt.quick = Some(now + Duration::from_secs(5))
+                    }
                 }
                 return replies;
             }
@@ -1015,6 +1067,15 @@ impl Supervisor {
             "wake" => {
                 let retry = cmd["retry"] == true;
                 let ble = cmd["fromBle"] == true;
+                if s.rt.mt7921_only {
+                    // Only a fresh Start can borrow the adapter. During a session
+                    // another transfer can cancel the pending five-second release.
+                    if !ble && s.state == RadioState::On && s.rt.wanted && !s.rt.stopping {
+                        s.last_use = now;
+                        s.rt.quick = None;
+                    }
+                    return replies;
+                }
                 if s.config.paused_after_quit
                     || s.config.mode == NetMode::Off
                     || (s.effective_mode() == NetMode::OnDemand && !s.radio_holds.is_empty())
@@ -1052,6 +1113,9 @@ impl Supervisor {
             }
             "mode" => {
                 if let Some(m) = cmd["mode"].as_str().and_then(NetMode::parse_wire) {
+                    if s.rt.mt7921_only && m.is_always_on() {
+                        return vec![s.snapshot()];
+                    }
                     if s.mode_selection_noop(m) {
                         return replies;
                     }
@@ -1176,7 +1240,7 @@ impl Supervisor {
                     "data-plane-accel" => &mut s.config.data_plane_accel,
                     "station-wifi6" => &mut s.config.station_wifi6,
                     "keep-windows-mac" => &mut s.config.keep_windows_mac,
-                    "quick-release-ondemand" => &mut s.config.quick_release_ondemand,
+                    "quick-release-ondemand" if !s.rt.mt7921_only => &mut s.config.quick_release_ondemand,
                     _ => return replies,
                 };
                 if *flag == value {

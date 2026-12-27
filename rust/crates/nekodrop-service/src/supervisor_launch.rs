@@ -74,6 +74,9 @@ impl Supervisor {
                 // A power cycle while taken leaves a Realtek USB adapter in
                 // driver-CD mode with no vendor driver to switch it; eject it
                 // back to the Wi-Fi function before giving up.
+                if self.hw.mt7921_data().is_some() {
+                    return Err("expected exactly one MT7921 (14C3:7961 or 14C3:0608)".into());
+                }
                 if !card::switch_realtek_cd_mode() {
                     return Err("no supported Wi-Fi card".into());
                 }
@@ -90,6 +93,14 @@ impl Supervisor {
             s.effective_mode() == NetMode::Concurrent
         };
         let native = fresh && !card::bound_to_proxy(&c);
+        if let Some(base) = self.hw.mt7921_data() {
+            if fresh && !native {
+                return Err("MT7921 already claimed; return it to Windows before starting".into());
+            }
+            if native {
+                crate::recovery::preflight_mt7921(base, &c).map_err(|e| e.to_string())?;
+            }
+        }
         if native {
             let data = self.hw.native(&c);
             let windows_private = concurrent && c.network_interface_id.zip(data.current.as_ref())

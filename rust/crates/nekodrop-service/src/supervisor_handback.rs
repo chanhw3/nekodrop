@@ -87,6 +87,36 @@ impl Supervisor {
             }
             s.rt.unclean
         };
+        if let Some(base) = self.hw.mt7921_data() {
+            let c = card.or_else(|| self.hw.find(None))
+                .ok_or("MT7921 missing or ambiguous; no adapter changed")?;
+            if self.hw.bind_pending(&c) {
+                let mut s = self.lock();
+                if s.rt.epoch == epoch {
+                    s.rt.retry_at = Some(now + Duration::from_secs(2));
+                    s.rt.stopping = true;
+                }
+                return Ok(());
+            }
+            if cfg.card_off_bus && self.hw.still_off_bus(&c) {
+                return Err("MT7921 is not responding. Power off fully before retrying recovery.".into());
+            }
+            // Do not announce Off until the original driver and WLAN interface
+            // are usable. The worker gate serializes recovery with the next wake.
+            let restored = crate::recovery::return_mt7921(base, &c, &preferred)
+                .map_err(|e| format!("MT7921 handback failed: {e}"))?;
+            let mut s = self.lock();
+            if s.rt.proxy_ready && !restored {
+                return Err("MT7921 handback record missing; unable to confirm the original driver".into());
+            }
+            s.rt.unclean = false;
+            if s.config.card_off_bus {
+                s.config.card_off_bus = false;
+                self.save(&s);
+            }
+            drop(s);
+            return self.finish_handback(epoch, claimed && restored);
+        }
         if let Some(id) = cfg.station_tap_id {
             match self.hw.release(id) {
                 Ok(()) => {
@@ -191,6 +221,10 @@ impl Supervisor {
             *self.reconnect.lock().unwrap_or_else(|e| e.into_inner()) = task;
             }
         }
+        self.finish_handback(epoch, claimed)
+    }
+
+    fn finish_handback(&self, epoch: u64, restored: bool) -> Result<()> {
         let mut s = self.lock();
         s.rt.proxy_ready = false;
         s.rt.bind_attempted = false;
@@ -213,11 +247,19 @@ impl Supervisor {
         s.rt.scan.clear();
         s.rt.scan_at = None;
         s.rt.scan_backoff_at = None;
+        if s.rt.mt7921_only {
+            s.config.mode = NetMode::Off;
+            s.rt.resume = false;
+            self.save(&s);
+        }
         if s.rt.hold {
             s.state = RadioState::Error
         } else {
             s.state = RadioState::Off;
-            s.detail.clear()
+            s.detail.clear();
+            if s.rt.mt7921_only && restored {
+                s.detail.push_str("MT7921 driver restored");
+            }
         }
         s.rt.quit_return = false;
         if std::mem::take(&mut s.rt.resume) && !s.rt.shutdown {

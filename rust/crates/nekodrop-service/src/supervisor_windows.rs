@@ -131,7 +131,9 @@ impl WindowsHardwareBackend {
         for _ in 0..if proxy { 300 } else { 50 } {
             let observed = self.find(Some(&c.instance_id));
             if if proxy {
-                observed.is_some_and(|o| o.started && card::taken_by_our_proxy(&o))
+                observed.is_some_and(|o| o.started && card::taken_by_our_proxy(&o)
+                    && (!crate::MT7921_ONLY || (o.problem == 0
+                        && o.provider.eq_ignore_ascii_case(&c.profile.proxy_provider))))
             } else {
                 card::vendor_driver_started(observed.as_ref(), &c.instance_id, path)
             } {
@@ -149,6 +151,9 @@ impl WindowsHardwareBackend {
     }
 }
 impl HardwareBackend for WindowsHardwareBackend {
+    fn mt7921_data(&self) -> Option<&Path> {
+        crate::MT7921_ONLY.then_some(self.data.as_path())
+    }
     fn bind_pending(&self, c: &CardInfo) -> bool {
         card::pending_bind(Self::bind_key(c)).is_some()
     }
@@ -168,6 +173,9 @@ impl HardwareBackend for WindowsHardwareBackend {
                 .join(radio_backends::chip_exe_name(c.profile.chip)),
         );
         cmd.arg("--probe");
+        if crate::MT7921_ONLY {
+            cmd.arg("--instance").arg(&c.instance_id);
+        }
         storage::run(cmd, 8).map_or(true, |s| s.contains("the card stopped answering on PCIe"))
     }
     fn initialize(&self) -> Result<()> {
@@ -206,7 +214,7 @@ impl HardwareBackend for WindowsHardwareBackend {
         upper(&mut v);
         v["Mode"] = json!(format!("{:?}", c.mode));
         if let Err(e) = storage::atomic(
-            &self.data.join("service.json"),
+            &self.data.join(crate::SERVICE_CONFIG),
             &serde_json::to_vec_pretty(&v).unwrap(),
         ) {
             tracing::warn!("save settings: {e}")
@@ -331,7 +339,7 @@ impl HardwareBackend for WindowsHardwareBackend {
         reconnect: bool,
         cancel: &dyn Fn() -> bool,
     ) -> bool {
-        let cfg = ServiceConfig::load(&self.data.join("service.json"));
+        let cfg = ServiceConfig::load(&self.data.join(crate::SERVICE_CONFIG));
         let mac = if cfg.hardware_mac_card.eq_ignore_ascii_case(&c.instance_id) {
             cfg.hardware_mac.as_str()
         } else {

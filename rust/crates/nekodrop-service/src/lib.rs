@@ -41,13 +41,19 @@ use std::sync::Arc;
 use supervisor::Supervisor;
 use tracing_subscriber::EnvFilter;
 
+// Build-time policy, never a switch supplied by an unprivileged pipe client.
+const MT7921_ONLY: bool = option_env!("NEKODROP_MT7921_ONLY").is_some();
+
 const SERVICE_NAME: &str = "NekoDropService";
+// Keep personal tuning separate from previous installs. The global lease and
+// per-device handoff records must remain shared across upgrades.
+const SERVICE_CONFIG: &str = if MT7921_ONLY { "service-mt7921.json" } else { "service.json" };
 
 fn default_config_path() -> PathBuf {
     let base = std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("nekodrop").join("service.json")
+    base.join("nekodrop").join(SERVICE_CONFIG)
 }
 
 fn default_data_dir() -> PathBuf {
@@ -62,6 +68,17 @@ fn apply_manual_card(cfg: &ServiceConfig) {
 }
 
 fn run_give_back() -> ExitCode {
+    if MT7921_ONLY {
+        // The caller owns the recovery lease. A new supervisor starts in Off
+        // even before processing work, so check the actual hardware directly.
+        return match recovery::recover_stopped_mt7921(&default_data_dir()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("MT7921 recovery failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let cfg = ServiceConfig::load(&default_config_path());
     apply_manual_card(&cfg);
     let plugins = RadioPluginHost::load(
@@ -89,7 +106,8 @@ fn run_give_back() -> ExitCode {
 }
 
 fn run_status() -> ExitCode {
-    let cfg = ServiceConfig::load(&default_config_path());
+    let mut cfg = ServiceConfig::load(&default_config_path());
+    if MT7921_ONLY && cfg.mode.is_always_on() { cfg.mode = config::NetMode::Off; }
     apply_manual_card(&cfg);
     match tap_net::station_tap_find(cfg.station_tap_id) {
         None => println!("station TAP: no nekodrop TAP-Windows adapter found"),
@@ -278,11 +296,15 @@ async fn run_service_loop(
     .map_err(std::io::Error::other)??;
     let cfg_path = default_config_path();
     let cfg = ServiceConfig::load(&cfg_path);
-    let plugins = RadioPluginHost::load(
-        &RadioPluginHost::default_root(),
-        cfg.allow_unsigned_local_radio_plugins,
-        None,
-    );
+    let plugins = if MT7921_ONLY {
+        RadioPluginHost::default()
+    } else {
+        RadioPluginHost::load(
+            &RadioPluginHost::default_root(),
+            cfg.allow_unsigned_local_radio_plugins,
+            None,
+        )
+    };
     tracing::info!(
         "nekodrop-service (rust) starting: {} built-in profiles, {} radio plugin(s), {} broken",
         card_catalog::builtin_profiles().len(),
@@ -365,6 +387,9 @@ async fn run_service_loop(
         file.line("service stopped");
         file.close();
         stopped.map_err(std::io::Error::other)?;
+        if MT7921_ONLY {
+            recovery::ensure_no_pending(&default_data_dir())?;
+        }
         result
     }
     #[cfg(not(windows))]
@@ -437,15 +462,17 @@ fn run_windows_service() -> windows_service::Result<()> {
             process_id: None,
         });
 
-        if let Ok(rt) = tokio::runtime::Runtime::new() {
-            let _ = rt.block_on(run_service_loop(Some(stop_rx), wake_rx));
-        }
+        let outcome = tokio::runtime::Runtime::new().and_then(|rt| {
+            rt.block_on(run_service_loop(Some(stop_rx), wake_rx))
+        });
+        let failed = MT7921_ONLY && outcome.is_err();
+        if let Err(e) = outcome { tracing::error!("service stopped with error: {e}"); }
 
         let _ = status_handle.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: ServiceState::Stopped,
             controls_accepted: ServiceControlAccept::empty(),
-            exit_code: ServiceExitCode::Win32(0),
+            exit_code: ServiceExitCode::Win32(if failed { 1 } else { 0 }),
             checkpoint: 0,
             wait_hint: Duration::default(),
             process_id: None,

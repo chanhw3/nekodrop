@@ -317,6 +317,7 @@ int main(int argc, char **argv) {
   uint8_t channel = 149;
   unsigned width = 80;
   unsigned run_for = 0;
+  std::string instance;
   std::string sta_config_path;
   std::string stated_country; /* empty when the service does not know it */
   mtk::MtkDevice::Options dev_opts;
@@ -327,6 +328,9 @@ int main(int argc, char **argv) {
     const auto next_val = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
     if (a == "--probe") {
       probe_only = true;
+    } else if (a == "--instance") {
+      instance = next_val();
+      if (instance.empty()) return 1;
     } else if (a == "--reset") {
       reset_only = true;
     } else if (a == "--boot-test") {
@@ -356,7 +360,7 @@ int main(int argc, char **argv) {
   }
   if (channel <= 14) width = 20;
 
-  mtk::MtkDevice dev(log_line);
+  mtk::MtkDevice dev(log_line, instance);
   dev.set_stop_check(stopping);
   std::string err;
 
