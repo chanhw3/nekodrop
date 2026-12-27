@@ -25,7 +25,8 @@
 # only AirDrop (with the radar view) for a new install. Every module's files are
 # always installed; modules.json only says which are on, so the plugin store
 # turns modules on and off without downloading anything.
-param([switch]$DryRun, [string]$Target = "$env:ProgramFiles\nekodrop", [switch]$SelfTest, [string]$Modules = '*')
+param([switch]$DryRun, [string]$Target = "$env:ProgramFiles\nekodrop", [switch]$SelfTest, [string]$Modules = '*',
+      [switch]$RequireMt7921)
 $ErrorActionPreference = 'Stop'
 $explicitPlusTrust = ($Modules -split ',' | ForEach-Object { $_.Trim() }) -contains 'appleidplus'
 
@@ -276,6 +277,52 @@ function Test-SupportedWifiCard($dev) {
 function Get-RadioPlan($Devices) {
   $cards = @($Devices | Where-Object { $null -ne $_ -and (Test-SupportedWifiCard $_) })
   return [pscustomobject]@{ Cards = $cards; LanOnly = ($cards.Count -eq 0) }
+}
+
+# The personal build shares the upstream service name and recovery tools.
+# Never replace those tools while another adapter is held by an earlier build.
+function Get-Mt7921RadioPlan($Devices, $Drivers) {
+  $bound = @{}
+  foreach ($driver in $Drivers) {
+    if ($driver.DriverProviderName -eq 'winairdrop project' -or
+        $driver.InfName -in 'winawdl_regproxy.inf','nekodrop-wlan.inf','nekodrop_winusb.inf') {
+      $bound["$($driver.DeviceID)"] = $true
+    }
+  }
+  foreach ($dev in $Devices) {
+    if ($dev.InstanceId -notmatch '^(PCI|USB)\\') { continue }
+    if ($dev.Class -eq 'WinAwdlRadio' -or $dev.Service -eq 'nekodrop-wlan' -or $bound.ContainsKey($dev.InstanceId)) {
+      throw 'A card still uses a nekodrop driver. Restore Windows Wi-Fi with the previous installation before continuing.'
+    }
+  }
+  $plan = Get-RadioPlan $Devices
+  if ($plan.Cards.Count -ne 1 -or $plan.Cards[0].InstanceId -notmatch '^PCI\\VEN_14C3&DEV_(7961|0608)(?=&|\\|$)') {
+    throw 'This build requires one MT7921 (14C3:7961 or 14C3:0608) and no other supported AirDrop adapter.'
+  }
+  if ($plan.Cards[0].Status -ne 'OK' -or $plan.Cards[0].Class -ne 'Net') {
+    throw 'Enable the MT7921 and restore its Windows network driver before installing.'
+  }
+  return $plan
+}
+
+function Assert-Mt7921Inf([string[]]$Lines) {
+  # Validate the staged catalogue's input. Never rewrite a signed package.
+  $bindings = @($Lines | Where-Object { $_ -match '^\s*[^;].*=\s*RegProxy\s*,' })
+  if ($bindings.Count -ne 2) { throw 'Expected exactly two MT7921 proxy models.' }
+  foreach ($device in '0608','7961') {
+    if (!($bindings -match "=\s*RegProxy\s*,\s*PCI\\VEN_14C3&DEV_$device\s*$")) {
+      throw "Missing MT7921 proxy model: 14C3:$device"
+    }
+  }
+}
+
+function Set-Mt7921Firewall([string]$Group, [string]$Engine) {
+  # Drop our previous allows on upgrade, including LAN rules. User blocks win.
+  Get-NetFirewallRule -Group $Group -ErrorAction SilentlyContinue |
+    Where-Object { $_.Action -eq 'Allow' } | Remove-NetFirewallRule -ErrorAction Stop
+  $air = @{ Group = $Group; Direction = 'Inbound'; Action = 'Allow'; Program = $Engine; RemoteAddress = 'fe80::/64' }
+  New-NetFirewallRule @air -DisplayName 'nekodrop AirDrop receiver' -Protocol TCP -LocalPort '8771-8779','18771-18779','28771-28779' | Out-Null
+  New-NetFirewallRule @air -DisplayName 'nekodrop AirDrop discovery' -Protocol UDP -LocalPort 5353 | Out-Null
 }
 $Be211UnsupportedMessage = 'This PC has an Intel BE211 (PCI\VEN_8086&DEV_A840). It uses a WH radio and different firmware from the BE201; nekodrop does not support it.'
 $NoSupportedCard = 'This PC has no Wi-Fi card nekodrop supports (Intel AX201, AX200, AX203, AX210, AX211, AX411, 9560 on Qu, BE200/BE201 (experimental), Realtek RTL8821CE/RTL8852BE/RTL8852CE/RTL8922AE, MediaTek MT7902/MT7920/MT7921/MT7922/MT7925/MT7927 (experimental), or Qualcomm WCN7850); nekodrop cannot run here.'
@@ -1060,6 +1107,22 @@ if ($SelfTest) {
   )
   $fwHits = @(Select-BlockingNekoDropFirewallRules $fwSample $fwTarget)
   if ($fwHits.Count -ne 1 -or $fwHits[0].DisplayName -ne 'Python') { $fail += "blocking firewall rule selection: got $($fwHits.Count)" }
+  & {
+    $added = New-Object 'System.Collections.Generic.List[string]'
+    $removed = New-Object 'System.Collections.Generic.List[string]'
+    function Get-NetFirewallRule($Group) { $fwSample }
+    function Remove-NetFirewallRule { process { $removed.Add($_.DisplayName) } }
+    function New-NetFirewallRule($Program, $Direction, $Action, $RemoteAddress, $Protocol, $LocalPort) {
+      if ($Program -ne "$fwTarget\nekodrop-engine.exe" -or $Action -ne 'Allow' -or
+          $Direction -ne 'Inbound' -or $RemoteAddress -ne 'fe80::/64') { throw 'Unexpected MT7921 firewall scope' }
+      $added.Add("$Protocol $($LocalPort -join ',')")
+    }
+    Set-Mt7921Firewall 'test' "$fwTarget\nekodrop-engine.exe"
+    if (($removed -join ',') -ne 'Python Allow' -or
+        ($added -join ';') -ne 'TCP 8771-8779,18771-18779,28771-28779;UDP 5353') {
+      throw 'MT7921 firewall altered block rules or enabled unexpected ports'
+    }
+  }
 
   # The tables and functions are a copy of report.ps1's, and the supported IDs
   # are restore.ps1's too: compare them when those files sit beside this one
@@ -1116,6 +1179,25 @@ if ($SelfTest) {
   $ac3165 = Dev 'PCI\VEN_8086&DEV_3165&SUBSYS_44108086&REV_79' 'Intel(R) Dual Band Wireless-AC 3165'
   $unknown = Dev 'PCI\VEN_1234&DEV_0000' 'Unknown wireless adapter'
   $ax = Dev 'PCI\VEN_8086&DEV_2723&SUBSYS_00848086' 'Intel Wi-Fi 6 AX200'
+  $mtCards = foreach ($id in '7961','0608') {
+    $dev = [pscustomobject]@{ InstanceId = "PCI\VEN_14C3&DEV_$id&SUBSYS_12345678\1"; Class = 'Net'; Status = 'OK' }
+    if ((Get-Mt7921RadioPlan @($dev) @()).Cards[0] -ne $dev) { $fail += "MT7921 rejected $id" }
+    $dev
+  }
+  $controlled = [pscustomobject]@{ DeviceID = $unknown.InstanceId; DriverProviderName = 'winairdrop project' }
+  foreach ($fixture in @(
+    @{ Devices = @() }, @{ Devices = @($ax) }, @{ Devices = $mtCards },
+    @{ Devices = @($mtCards[0],$ax) },
+    @{ Devices = @($mtCards[0],$unknown); Drivers = @($controlled) },
+    @{ Devices = @($mtCards[0],(Dev 'PCI\VEN_1234&DEV_1234' 'Old proxy' 'WinAwdlRadio')) },
+    @{ Devices = @((Dev 'PCI\VEN_14C3&DEV_79610' 'MT7921')) },
+    @{ Devices = @((Dev 'PCI\VEN_14C3&DEV_7922' 'MT7921')) }
+  )) {
+    try { $null = Get-Mt7921RadioPlan @fixture; $fail += 'MT7921 accepted unsafe adapter selection' } catch { }
+  }
+  $mtInf = @('%DeviceDesc% = RegProxy, PCI\VEN_14C3&DEV_0608', '%DeviceDesc% = RegProxy, PCI\VEN_14C3&DEV_7961')
+  Assert-Mt7921Inf $mtInf
+  try { Assert-Mt7921Inf ($mtInf + '%Other% = RegProxy, PCI\VEN_14C3&DEV_7922'); $fail += 'MT7921 accepted broad INF' } catch { }
   foreach ($candidate in $ac3165, $unknown, (Dev 'USB\VID_A69C&PID_8D81'), (Dev 'PCI\VEN_8086&DEV_27230'), (Dev 'PCI\VEN_8086&DEV_A840' 'Intel Wi-Fi 7 BE211')) {
     if (-not (Get-RadioPlan @($candidate)).LanOnly) { $fail += "unsafe radio match: $($candidate.InstanceId)" }
   }
@@ -1246,6 +1328,8 @@ if (-not $isAdmin) {
 
 $Source = $PSScriptRoot
 $hasUnified = Test-Path -LiteralPath "$Source\nekodrop-engine.exe" -PathType Leaf
+$mt7921Only = Test-Path -LiteralPath "$Source\mt7921-airdrop-only" -PathType Leaf
+if ($RequireMt7921 -and !$mt7921Only) { throw 'Incomplete MT7921 installer: missing profile marker.' }
 # Reject incomplete packages before touching the running installation.
 if (-not $DryRun) {
   if (Test-Path -LiteralPath "$Source\nekodrop.dll" -PathType Leaf) {
@@ -1254,7 +1338,8 @@ if (-not $DryRun) {
     }
   }
   if (-not (Test-Path -LiteralPath "$Source\nekodrop.exe" -PathType Leaf)) { throw 'Missing client executable' }
-  $components = if ($hasUnified) { 'engine','plugin-host','flclash-link','huaweishare' }
+  $components = if ($mt7921Only) { 'engine' }
+                elseif ($hasUnified) { 'engine','plugin-host','flclash-link','huaweishare' }
                 else { 'plugin-host','service-rs','cli','airdrop','localsend','quickshare','huaweishare','mta','xiaomi' }
   foreach ($name in $components) {
     $required = Join-Path $Source "nekodrop-$name.exe"
@@ -1300,7 +1385,26 @@ function Step($what, [scriptblock]$do) {
 }
 
 $pnpAll = @(Get-PnpDevice -PresentOnly -ErrorAction Stop)
-$plan = Get-RadioPlan $pnpAll
+if ($mt7921Only) {
+  $drivers = @(Get-CimInstance Win32_PnPSignedDriver -Property DeviceID,DriverProviderName,InfName -ErrorAction Stop)
+  if (!$drivers.Count) { throw 'Could not check existing driver bindings.' }
+  $plan = Get-Mt7921RadioPlan $pnpAll $drivers
+  foreach ($required in 'radio\nekodrop-radio-mtk.exe','awdl\awdld.exe','awdl\wintun.dll',
+                            'driver\winawdl_regproxy.inf','driver\winawdl_regproxy.cat','driver\winawdl_regproxy.dll',
+                            'restore.cmd','restore.ps1','uninstall.ps1') {
+    if (!(Test-Path -LiteralPath (Join-Path $Source $required) -PathType Leaf)) { throw "Missing MT7921 component: $required" }
+  }
+  Assert-Mt7921Inf (Get-Content -LiteralPath (Join-Path $Source 'driver\winawdl_regproxy.inf'))
+  Step 'check the MT7921 engine profile before changing the installation' {
+    $applets = & "$Source\nekodrop-engine.exe" --list
+    if ($LASTEXITCODE -ne 0 -or ($applets -join ' ').Trim() -ne 'airdrop service cli') {
+      throw 'The staged service is not the MT7921 AirDrop-only build.'
+    }
+  }
+  'MT7921 AirDrop only. Windows retains the Wi-Fi adapter until AirDrop is explicitly requested.'
+} else {
+  $plan = Get-RadioPlan $pnpAll
+}
 $supportedCards = $plan.Cards
 $lanShareOnly = $plan.LanOnly
 if ($lanShareOnly) {
@@ -1375,7 +1479,9 @@ Step 'stop an earlier service' {
   Stop-FromTarget | Out-Null
 }
 $freshLan = $false
-if ("$Modules".Trim() -eq 'auto') {
+if ($mt7921Only) {
+  $Modules = 'radar'
+} elseif ("$Modules".Trim() -eq 'auto') {
   $freshLan = $lanShareOnly -and !(Test-Path -LiteralPath (Join-Path $Target 'modules.json')) -and !(Test-Path -LiteralPath (Join-Path $Target 'nekodrop.exe'))
   $auto = Get-AutoModules $Target
   $Modules = $auto.Spec
@@ -1512,9 +1618,9 @@ $driver = Join-Path $Target 'driver'
 # The WinUSB package for the USB adapters. Optional in the stage: a PCI-only
 # installer carries just the register proxy.
 $winusbInf = Join-Path $driver 'nekodrop_winusb.inf'
-$hasWinusb = Test-Path -LiteralPath $winusbInf
+$hasWinusb = !$mt7921Only -and (Test-Path -LiteralPath $winusbInf)
 # A PC whose only supported card is the USB adapter cannot run without it.
-if (-not $hasWinusb) {
+if (!$mt7921Only -and !$hasWinusb) {
   $usbPresent = [bool]@($pnpAll | Where-Object { "$($_.InstanceId)" -match '^USB\\VID_(?:2357&PID_0150|0BDA&PID_C820|0BDA&PID_C811)(?=&|\\|$)' }).Count
   $pciPresent = [bool]@($pnpAll | Where-Object { (Test-SupportedWifiCard $_) -and "$($_.InstanceId)" -match '^PCI\\' }).Count
   if ($usbPresent -and -not $pciPresent) {
@@ -1650,7 +1756,9 @@ Step 'add the driver packages to the store (binds nothing)' {
 
 }
 'Network'
-if ($lanShareOnly) {
+if ($mt7921Only) {
+  '  TAP adapter skipped: MT7921 AirDrop only.'
+} elseif ($lanShareOnly) {
   '  TAP adapter skipped: LAN share protocols use the existing Windows network interface.'
 } else {
   Step "nekodrop's own TAP adapter (DHCP) for Wi-Fi beside AirDrop" {
@@ -1658,6 +1766,11 @@ if ($lanShareOnly) {
     catch { "    TAP adapter not ready ($($_.Exception.Message)); concurrent mode will fall back to on-demand" }
   }
 }
+if ($mt7921Only) {
+  Step 'firewall: AirDrop engine only (IPv6 link-local)' {
+    Set-Mt7921Firewall $FirewallGroup $serviceExe
+  }
+} else {
 Step 'firewall: AirDrop (link-local), OPPO Share, LocalSend, Quick Share, Huawei and Xiaomi Share (local subnet)' {
   Get-NetFirewallRule -Group $FirewallGroup -ErrorAction SilentlyContinue | Remove-NetFirewallRule
   # Remove explicit Block rules for nekodrop's executables (commonly left behind
@@ -1706,8 +1819,7 @@ Step 'firewall: AirDrop (link-local), OPPO Share, LocalSend, Quick Share, Huawei
     }
   }
 }
-
-
+}
 # Never write service.json. Preserve disabled or manual startup choices.
 $restoreAuto = Join-Path $LogDir 'lan-share-restore-auto'
 if ($lanShareOnly) {

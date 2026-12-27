@@ -12,7 +12,7 @@
 # build\downloads already holds.
 # -ClientBackend wpf is only for Phase 4 rollback. Never publish its output as Rust.
 param([switch]$Offline, [switch]$BundleFirmware, [string]$TapVersion = '9.24.7-I601',
-      [ValidateSet('rust','wpf')][string]$ClientBackend = 'rust', [switch]$CiRust)
+      [ValidateSet('rust','wpf')][string]$ClientBackend = 'rust', [switch]$CiRust, [switch]$Mt7921Only)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\toolchain.ps1"
 $repo = Split-Path $PSScriptRoot -Parent
@@ -20,6 +20,9 @@ $wpf = $ClientBackend -eq 'wpf'
 # Only the workflow may supply binaries from its parallel prerequisite jobs.
 if ($CiRust -and ($wpf -or $env:GITHUB_ACTIONS -ne 'true' -or !$env:GITHUB_RUN_ID)) {
   throw '-CiRust requires a GitHub Actions native build'
+}
+if ($Mt7921Only -and (!$CiRust -or $env:NEKODROP_MT7921_ONLY -ne '1')) {
+  throw 'The MT7921 profile requires the matching GitHub Actions release build.'
 }
 $stageName = if ($wpf) { 'stage-wpf' } else { 'stage' }
 $stage = Join-Path "$repo\build" $stageName
@@ -38,6 +41,10 @@ foreach ($dir in "$repo\build", $stage) {
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 New-Item -ItemType Directory -Force $stage, $downloads | Out-Null
 
+if ($Mt7921Only) {
+  Set-Content -LiteralPath "$stage\mt7921-airdrop-only" -Encoding Ascii -Value '1'
+  New-Item -ItemType Directory -Force "$stage\radio\firmware" | Out-Null
+} else {
 'radio'
 & "$PSScriptRoot\build-radio.ps1" | Out-Null
 New-Item -ItemType Directory -Force "$stage\radio\firmware" | Out-Null
@@ -90,11 +97,16 @@ if ($Offline -or $wpf -or $BundleFirmware) {
   Copy-Item "$mtBuild\firmware\WIFI_RAM_CODE_MT6639_2_1.bin", "$mtBuild\firmware\WIFI_MT6639_PATCH_MCU_2_1_hdr.bin" "$stage\radio\firmware\"
 }
 
+}
+
 'radio (MediaTek MT7922/MT7921/MT7920)'
-& "$PSScriptRoot\build-radio-mtk.ps1" | Out-Null
+& "$PSScriptRoot\build-radio-mtk.ps1" -Mt7921Only:$Mt7921Only | Out-Null
 $mtkBuild = "$repo\build\mtkradio"
 Copy-Item "$mtkBuild\nekodrop-radio-mtk.exe" "$stage\radio\"
-if ($Offline -or $wpf -or $BundleFirmware) {
+if ($Mt7921Only) {
+  Copy-Item "$mtkBuild\firmware\WIFI_MT7961_patch_mcu_1a_2_hdr.bin", "$mtkBuild\firmware\WIFI_RAM_CODE_MT7961_1a.bin",
+            "$mtkBuild\firmware\WIFI_MT7961_patch_mcu_1_2_hdr.bin", "$mtkBuild\firmware\WIFI_RAM_CODE_MT7961_1.bin" "$stage\radio\firmware\"
+} elseif ($Offline -or $wpf -or $BundleFirmware) {
   Copy-Item "$mtkBuild\firmware\WIFI_MT7922_patch_mcu_1_1_hdr.bin", "$mtkBuild\firmware\WIFI_RAM_CODE_MT7922_1.bin",
           "$mtkBuild\firmware\WIFI_MT7961_patch_mcu_1a_2_hdr.bin", "$mtkBuild\firmware\WIFI_RAM_CODE_MT7961_1a.bin",
           "$mtkBuild\firmware\WIFI_MT7961_patch_mcu_1_2_hdr.bin", "$mtkBuild\firmware\WIFI_RAM_CODE_MT7961_1.bin" "$stage\radio\firmware\"
@@ -107,7 +119,9 @@ Copy-Item "$repo\third_party\winawdl\build\awdl\awdld.exe", "$repo\third_party\w
 
 'apple id sign-in (Contacts Only)'
 $wd = "$repo\third_party\WirDrop"
-if ($CiRust) {
+if ($Mt7921Only) {
+  "  Apple ID helpers excluded from this build"
+} elseif ($CiRust) {
   if (!(Test-Path -LiteralPath "$wd\Cargo.toml")) { throw 'Missing pinned WirDrop checkout' }
   foreach ($variant in 'appleid','appleid-plus') {
     $dest = New-Item -ItemType Directory -Force "$stage\$variant"
@@ -125,11 +139,27 @@ if ($CiRust) {
 & "$repo\driver\regproxy\build.ps1" | Out-Null
 New-Item -ItemType Directory -Force "$stage\driver" | Out-Null
 Copy-Item "$repo\driver\regproxy\build\winawdl_regproxy.inf", "$repo\driver\regproxy\build\winawdl_regproxy.dll" "$stage\driver\"
+if ($Mt7921Only) {
+  # Limit the catalogue itself, even if the user later stages this INF manually.
+  $inf = "$stage\driver\winawdl_regproxy.inf"
+  $lines = Get-Content -LiteralPath $inf | Where-Object {
+    $_ -notmatch '=\s*RegProxy\s*,' -or $_ -match ',\s*PCI\\VEN_14C3&DEV_(7961|0608)\s*$'
+  }
+  $models = @($lines | Where-Object { $_ -match '=\s*RegProxy\s*,' })
+  if ($models.Count -ne 2 -or !($models -match 'DEV_7961') -or !($models -match 'DEV_0608')) {
+    throw 'Unexpected MT7921 driver model list'
+  }
+  Set-Content -LiteralPath $inf -Value $lines -Encoding Ascii
+} else {
 # WinUSB proxy for the USB Realtek cards (RTL8832CU): static INF, system winusb.sys.
 Copy-Item "$repo\driver\winusb\nekodrop_winusb.inf" "$stage\driver\"
+}
 $now = Get-Date
 & $tools.StampInf -f "$stage\driver\winawdl_regproxy.inf" -d * -v "0.1.$(($now - [datetime]'2026-01-01').Days).$($now.Hour * 60 + $now.Minute)" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "StampInf failed ($LASTEXITCODE)" }
+if (!$Mt7921Only) {
 & $tools.StampInf -f "$stage\driver\nekodrop_winusb.inf" -d * -v "0.1.$(($now - [datetime]'2026-01-01').Days).$($now.Hour * 60 + $now.Minute)" | Out-Null
+}
 & $tools.Inf2Cat "/driver:$stage\driver" /os:10_X64 /uselocaltime | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed ($LASTEXITCODE)" }
 
@@ -209,14 +239,16 @@ if ($LASTEXITCODE -ne 0) { throw 'Rust nekodrop-cli self-test failed' }
 & "$stage\nekodrop-cli.exe" verify-manifests "$repo"
 if ($LASTEXITCODE -ne 0) { throw 'Rust nekodrop-cli manifest verification failed' }
 } else {
-  $release = if ($CiRust) { "$repo\build\ci-client" } else { "$repo\rust\target\release" }
-  foreach ($binary in 'nekodrop-engine.exe','nekodrop-mcp.exe','nekodrop-plugin-host.exe','nekodrop-huaweishare.exe') {
+  $release = if ($CiRust -and !$Mt7921Only) { "$repo\build\ci-client" } else { "$repo\rust\target\release" }
+  $binaries = @('nekodrop-engine.exe')
+  if (!$Mt7921Only) { $binaries += 'nekodrop-mcp.exe','nekodrop-plugin-host.exe','nekodrop-huaweishare.exe' }
+  foreach ($binary in $binaries) {
     Copy-Item -LiteralPath "$release\$binary" -Destination $stage -Force
   }
   Copy-Item "$release\nekodrop-gpui.exe" "$stage\nekodrop.exe" -Force
   # Exercise the packaged GPUI module CLI, without starting either sign-in
   # helper or writing modules.json into the installer payload.
-  if (Test-Path -LiteralPath "$wd\Cargo.toml") {
+  if (!$Mt7921Only -and (Test-Path -LiteralPath "$wd\Cargo.toml")) {
     foreach ($helper in 'appleid\appleid.exe','appleid-plus\appleid-plus.exe',
                         'appleid\appleid-anisette.exe','appleid-plus\appleid-anisette.exe',
                         'appleid-plus\apple_root_ca.der') {
@@ -250,13 +282,24 @@ if ($LASTEXITCODE -ne 0) { throw 'Rust nekodrop-cli manifest verification failed
       Remove-Item -LiteralPath $probe -Recurse -Force -ErrorAction SilentlyContinue
     }
   }
-  Copy-Item "$release\nekodrop-flclash-shim.exe" "$stage\nekodrop-flclash-link.exe" -Force
-  foreach ($binary in 'nekodrop-engine.exe','nekodrop-huaweishare.exe') {
+  if ($Mt7921Only) {
+    $applets = & "$stage\nekodrop-engine.exe" --list
+    if ($LASTEXITCODE -or (($applets -join ' ').Trim() -ne 'airdrop service cli')) {
+      throw "Unexpected engine profile: $applets"
+    }
+    $selftests = @('nekodrop-engine.exe')
+  } else {
+    Copy-Item "$release\nekodrop-flclash-shim.exe" "$stage\nekodrop-flclash-link.exe" -Force
+    $selftests = @('nekodrop-engine.exe','nekodrop-huaweishare.exe')
+  }
+  foreach ($binary in $selftests) {
     & "$stage\$binary" --selftest
     if ($LASTEXITCODE) { throw "$binary self-test failed" }
   }
+  if (!$Mt7921Only) {
   & "$stage\nekodrop-engine.exe" cli verify-manifests "$repo"
   if ($LASTEXITCODE) { throw 'Manifest verification failed' }
+  }
   foreach ($managed in 'coreclr.dll','hostfxr.dll','PresentationFramework.dll','nekodrop.dll','nekodrop-plugin-host.dll') {
     if (Test-Path -LiteralPath "$stage\$managed") { throw "Managed desktop artifact in staging: $managed" }
   }
@@ -283,6 +326,7 @@ $legacy = Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object {
   $_.Name -match '^(python(w|[0-9]+)?\.(exe|dll|zip)|NekoDropService\.(exe|dll))$|\.(py|pyc|pyd)$'
 }
 if ($legacy) { throw "Legacy runtime in payload: $($legacy.FullName -join ', ')" }
+if (!$Mt7921Only) {
 'downloads'
 $tap = "$downloads\tap-windows-$TapVersion.exe"
 if (-not $Offline -and -not (Test-Path $tap)) {
@@ -296,13 +340,17 @@ if (Test-Path $tap) {
   Copy-Item $tap "$stage\tap-windows.exe"
 }
 
+}
+
 'licenses'
+New-Item -ItemType Directory -Force "$stage\licenses" | Out-Null
+if (!$Mt7921Only) {
 $intel = if ($env:NEKODROP_INTEL_FIRMWARE_ROOT) { $env:NEKODROP_INTEL_FIRMWARE_ROOT } else { "$repo\third_party\ForbiddenItlwm" }
 Copy-Item "$repo\third_party\androp\LICENSE" "$stage\HuaweiShare-LICENSE.txt"
 Copy-Item "$repo\third_party\androp\NOTICE.en.md" "$stage\HuaweiShare-NOTICE.md"
-New-Item -ItemType Directory -Force "$stage\licenses" | Out-Null
 Copy-Item "$intel\LICENSE" "$stage\licenses\ForbiddenItlwm-GPL-2.0.txt"
 Copy-Item "$intel\iwlwifi-firmware-license" "$stage\licenses\iwlwifi-firmware.txt"
+}
 Copy-Item "$repo\third_party\winawdl\LICENSE" "$stage\licenses\winawdl-MIT.txt"
 Copy-Item "$repo\third_party\winawdl\awdl\LICENSE" "$stage\licenses\awdld-GPL-3.0.txt"
 Copy-Item "$repo\third_party\winawdl\airdrop\LICENSE" "$stage\licenses\airdrop-engine-MIT.txt"
@@ -311,12 +359,14 @@ if (-not $wpf) {
   # Keep the exception, its versioned inventory and the upstream license together.
   Copy-Item -LiteralPath "$repo\docs\GPUI.md", "$repo\docs\GPUI-dependencies.csv", "$repo\docs\GPUI-LICENSE-APACHE.txt" -Destination "$stage\licenses"
 }
+if (!$Mt7921Only) {
 Copy-Item "$rtw89Build\firmware\LICENCE.rtlwifi_firmware.txt" "$stage\licenses\rtlwifi-firmware.txt"
 if (Test-Path "$qcaBuild\firmware\LICENCE.qca_wcn7850.txt") {
   Copy-Item "$qcaBuild\firmware\LICENCE.qca_wcn7850.txt" "$stage\licenses\qca-wcn7850-firmware.txt"
 }
 Copy-Item "$repo\qcaradio\third_party\wcn7850\LICENSE" "$stage\licenses\wcn7850-core-ISC.txt"
-Copy-Item "$mtBuild\firmware\LICENCE.mediatek" "$stage\licenses\mediatek-firmware.txt"
+}
+Copy-Item "$mtkBuild\firmware\LICENCE.mediatek" "$stage\licenses\mediatek-firmware.txt"
 Copy-Item "$repo\mtkradio\third_party\connac3\LICENSE" "$stage\licenses\mt7925-connac3-BSD-3-Clause-Clear.txt"
 Copy-Item "$repo\mtradio\LICENSE.mt76" "$stage\licenses\mt76-BSD-3-Clause.txt"
 Copy-Item "$repo\third_party\winawdl\deps\wintun\LICENSE.txt" "$stage\licenses\wintun.txt"
@@ -329,6 +379,7 @@ $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\P
         Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 if ($iscc) {
   $defines = @()
+  if ($Mt7921Only) { $defines += '/DMt7921Only' }
   if ($wpf) { $defines += '/DWpfRollback' }
   & $iscc @defines "$repo\installer\nekodrop.iss" | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed ($LASTEXITCODE)" }

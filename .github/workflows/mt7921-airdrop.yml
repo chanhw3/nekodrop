@@ -20,6 +20,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Fetch the pinned MediaTek and AWDL build inputs
+        run: |
+          ./scripts/fetch-deps.ps1 -Mt7921Only 2>&1 | Tee-Object ci-fetch.log
+      - name: Install Inno Setup 6
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE) { throw 'Cannot install Inno Setup' }
+          }
       - name: Install Rust stable
         run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -32,10 +41,40 @@ jobs:
         run: |
           cargo build --locked --release --manifest-path rust/Cargo.toml -p nekodrop-gpui -p nekodrop-engine 2>&1 | Tee-Object ci-build.log
           if ($LASTEXITCODE) { throw "Native build failed" }
+      - name: Check MT7921 recovery, control, and transfer policy
+        run: |
+          cargo test --locked --release --manifest-path rust/Cargo.toml -p nekodrop-service -p nekodrop-airdrop -p nekodrop-core -p nekodrop-engine -p nekodrop-gpui mt7921_ 2>&1 | Tee-Object ci-tests.log
+          if ($LASTEXITCODE) { throw "MT7921 tests failed" }
+          $passed = @(Select-String -Path ci-tests.log -Pattern '^test .*mt7921_.* \.\.\. ok$')
+          if ($passed.Count -lt 10) { throw "Missing profile tests ($($passed.Count) passed)" }
+          Write-Output "::notice::$($passed.Count) MT7921 tests passed"
+      - name: Test transfers between two local AirDrop engines with explicit confirmation
+        run: |
+          python scripts/test-airdrop-loopback.py (Resolve-Path rust/target/release/nekodrop-engine.exe).Path --confirm 2>&1 | Tee-Object ci-loopback.log
+          if ($LASTEXITCODE) { throw "AirDrop loopback failed" }
+      - name: Build and test radio, AWDL, driver package, recovery scripts and installer
+        run: |
+          ./scripts/build-installer.ps1 -CiRust -Mt7921Only 2>&1 | Tee-Object ci-installer.log
+          $exe = Get-Item build/nekodrop-MT7921-AirDrop-Setup.exe -ErrorAction Stop
+          if ($exe.Length -lt 1MB) { throw "Incomplete installer" }
+          $digest = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  $($exe.Name)" | Set-Content "$exe.sha256" -Encoding ascii
+          Write-Output "::notice::Installer SHA256 $digest ($($exe.Length) bytes)"
+          Copy-Item docs/MT7921-AIRDROP.md build/START-HERE.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nekodrop-MT7921-AirDrop-win-x64
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+          path: |
+            build/nekodrop-MT7921-AirDrop-Setup.exe
+            build/nekodrop-MT7921-AirDrop-Setup.exe.sha256
+            build/START-HERE.md
       - name: Annotate build errors
         if: failure()
         run: |
-          Get-ChildItem ci-*.log | ForEach-Object {
+          Get-ChildItem ci-*.log | Sort-Object LastWriteTime -Descending | Select-Object -First 1 | ForEach-Object {
             $tail = (Get-Content $_ -Tail 60) -join "`n"
             $escaped = $tail.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
             Write-Output "::error::$escaped"

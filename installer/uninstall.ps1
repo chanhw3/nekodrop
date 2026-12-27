@@ -13,7 +13,7 @@
 #
 # Needs administrator rights. It is checked at run time, not with
 # #Requires -RunAsAdministrator, so -SelfTest can run without elevation.
-param([string]$Target = "$env:ProgramFiles\nekodrop", [switch]$Inno, [switch]$SelfTest)
+param([string]$Target = "$env:ProgramFiles\nekodrop", [switch]$Inno, [switch]$SelfTest, [switch]$RequireMt7921)
 $ErrorActionPreference = 'Continue'
 
 # Started from PowerShell 7, Windows PowerShell inherits PS7's PSModulePath:
@@ -100,13 +100,16 @@ function Stop-FromTarget {
       $byPath -and $_.ProcessId -ne $PID -and ($keep -notcontains [int]$_.ProcessId) -and
       $_.CommandLine -and $_.CommandLine.IndexOf($root.TrimEnd(''), [StringComparison]::OrdinalIgnoreCase) -ge 0 } |
     ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })
+  if ($mt7921Only) {
+    $ours = @($ours | Where-Object { $_.Path -and $_.Path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) })
+  }
   $ours = @($ours | Where-Object { $keep -notcontains [int]$_.Id } | Sort-Object Id -Unique)
   $ours | Stop-Process -Force -ErrorAction SilentlyContinue
   $ours | ForEach-Object { try { $_.WaitForExit(10000) | Out-Null } catch { } }
   $ours
 }
 
-function Remove-NekodropPath([string]$Path, [switch]$KeepUninstaller) {
+function Remove-NekodropPath([string]$Path, [switch]$KeepUninstaller, [switch]$KeepServiceConfig) {
   if (-not (Test-Path -LiteralPath $Path)) { return }
   $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
   if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -118,6 +121,7 @@ function Remove-NekodropPath([string]$Path, [switch]$KeepUninstaller) {
   }
   $skip = @()
   if ($KeepUninstaller) { $skip = @('unins000.exe', 'unins000.dat') }
+  if ($KeepServiceConfig) { $skip += 'service.json' }
   $bad = @()
   foreach ($child in @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) {
     if ($skip -contains $child.Name) { continue }
@@ -130,7 +134,7 @@ function Remove-NekodropPath([string]$Path, [switch]$KeepUninstaller) {
     }
     catch { $bad += "$($child.FullName): $($_.Exception.Message)" }
   }
-  if (-not $KeepUninstaller) {
+  if (-not $skip) {
     if (-not $bad) {
       try { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop }
       catch { $bad += "$($Path): $($_.Exception.Message)" }
@@ -206,6 +210,11 @@ if ($SelfTest) {
     $parent = [int](Get-CimInstance Win32_Process -Filter "ProcessId = $PID" -ErrorAction SilentlyContinue).ParentProcessId
     if ($parent -gt 0 -and $keep -notcontains $parent) { $fail += 'the parent process is not protected' }
 
+    New-Item -ItemType File -Path (Join-Path $other 'service.json') -ErrorAction Stop | Out-Null
+    Remove-NekodropPath -Path $other -KeepServiceConfig
+    if (!(Test-Path -LiteralPath (Join-Path $other 'service.json')) -or (Test-Path -LiteralPath (Join-Path $other 'other.exe'))) {
+      $fail += 'MT7921 uninstall failed to preserve just the previous service configuration'
+    }
     Remove-NekodropPath -Path $tmp -KeepUninstaller
     foreach ($name in 'unins000.exe', 'unins000.dat') {
       if (-not (Test-Path -LiteralPath (Join-Path $tmp $name) -PathType Leaf)) { $fail += "$name was removed with -KeepUninstaller" }
@@ -240,8 +249,10 @@ if (-not $isAdmin) {
 $Log = Join-Path $env:ProgramData 'nekodrop-uninstall.log'
 "nekodrop uninstall $(Get-Date -Format s), target $Target" | Set-Content $Log -ErrorAction SilentlyContinue
 $failures = 0
+$mt7921Only = $RequireMt7921 -or (Test-Path -LiteralPath (Join-Path $Target 'mt7921-airdrop-only')) -or
+              (Test-Path -LiteralPath (Join-Path $env:ProgramData 'nekodrop\service-mt7921.json'))
 
-Try-Step 'Remove the one-shot Wi-Fi recovery task' {
+Try-Step 'Wait for the one-shot Wi-Fi recovery task' {
   $task = Get-ScheduledTask -TaskName 'NekoDrop-WiFi-Recovery' -TaskPath '\' -ErrorAction SilentlyContinue
   if ($task) {
     $deadline = (Get-Date).AddMinutes(5)
@@ -250,12 +261,24 @@ Try-Step 'Remove the one-shot Wi-Fi recovery task' {
       $task = Get-ScheduledTask -TaskName 'NekoDrop-WiFi-Recovery' -TaskPath '\' -ErrorAction Stop
     }
     if ($task.State -eq 'Running') { throw 'Wi-Fi recovery is still running' }
-    Unregister-ScheduledTask -TaskName 'NekoDrop-WiFi-Recovery' -TaskPath '\' -Confirm:$false -ErrorAction Stop
   }
 }
 if ($failures) { throw 'Recovery is still active; keeping the driver and recovery files.' }
 
 Try-Step 'Giving the Wi-Fi card back' {
+  if ($mt7921Only) {
+    # Keep the backup, service and boot recovery task until the restricted
+    # engine confirms the exact adapter, original driver and WLAN interface.
+    $restore = Join-Path $Target 'restore.ps1'
+    if (!(Test-NekodropInstall $Target) -or
+        ((Get-Item -LiteralPath $restore -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw "Invalid MT7921 recovery path: $restore"
+    }
+    & $restore -RequireMt7921
+    if ($LASTEXITCODE -ne 0) { throw "MT7921 Wi-Fi handback failed. See $env:ProgramData\nekodrop\restore.log" }
+    Stop-FromTarget | Out-Null
+    return
+  }
   if (Get-Service $Service -ErrorAction SilentlyContinue) {
     Stop-Service $Service -Force -ErrorAction SilentlyContinue  # the card is given back below either way
     $deadline = (Get-Date).AddSeconds(20)
@@ -279,6 +302,12 @@ Try-Step 'Giving the Wi-Fi card back' {
 }
 
 if ($failures) { throw 'Could not confirm Wi-Fi handback; keeping the vendor backup and service.' }
+Try-Step 'Remove the one-shot Wi-Fi recovery task' {
+  if (Get-ScheduledTask -TaskName 'NekoDrop-WiFi-Recovery' -TaskPath '\' -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskName 'NekoDrop-WiFi-Recovery' -TaskPath '\' -Confirm:$false -ErrorAction Stop
+  }
+}
+if ($failures) { throw 'Recovery task could not be removed; keeping the driver and recovery files.' }
 Try-Step 'Service' {
   if (Get-Service $Service -ErrorAction SilentlyContinue) {
     sc.exe delete $Service | Out-Null
@@ -312,7 +341,12 @@ Try-Step 'Driver package and certificate' {
               ForEach-Object { $_.Name })
   }
   foreach ($name in $ours) {
-    pnputil /delete-driver $name /uninstall /force | Out-Null
+    if ($mt7921Only) {
+      # Any proxy still in use must stay attached to its device.
+      pnputil /delete-driver $name | Out-Null
+    } else {
+      pnputil /delete-driver $name /uninstall /force | Out-Null
+    }
     if ($LASTEXITCODE -ne 0) { throw "pnputil /delete-driver $name exited $LASTEXITCODE" }
   }
   foreach ($s in 'Root', 'TrustedPublisher') {
@@ -321,13 +355,16 @@ Try-Step 'Driver package and certificate' {
 }
 
 Try-Step 'Firewall' {
-  Get-NetFirewallRule -Group 'nekodrop AirDrop' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop
+  Get-NetFirewallRule -Group 'nekodrop AirDrop' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Action -eq 'Allow' } | Remove-NetFirewallRule -ErrorAction Stop
 }
 
 # The TAP-Windows package can also be in use by another program.
 # LAN-share-only installs never create the nekodrop TAP adapter. Do not remove
 # a pre-existing TAP adapter that may belong to another application.
-if (Test-Path -LiteralPath (Join-Path $Target 'lan-share-only')) {
+if ($mt7921Only) {
+  Write-Host 'MT7921 install: leaving any pre-existing TAP adapter untouched.'
+} elseif (Test-Path -LiteralPath (Join-Path $Target 'lan-share-only')) {
   Write-Host 'LAN-share-only install: leaving any pre-existing TAP adapter untouched.'
 } else {
   Try-Step 'TAP adapter' { & (Join-Path $PSScriptRoot 'setup-tap.ps1') -Uninstall }
@@ -344,7 +381,7 @@ Try-Step 'Files' {
   }
   foreach ($dir in @("$env:LOCALAPPDATA\nekodrop", "$env:ProgramData\nekodrop")) {
     if (-not (Test-Path -LiteralPath $dir)) { continue }
-    try { Remove-NekodropPath -Path $dir }
+    try { Remove-NekodropPath -Path $dir -KeepServiceConfig:($mt7921Only -and $dir -eq "$env:ProgramData\nekodrop") }
     catch { $errors += "$dir - $($_.Exception.Message)" }
   }
   if (Test-Path -LiteralPath $Target) {

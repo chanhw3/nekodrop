@@ -4,22 +4,36 @@
 ; (nekodrop-airdrop.exe), native Rust protocol workers, the register-proxy
 ; driver, TAP-Windows, firewall rules and the service.
 #define AppVersion "3.6.10"
+#ifdef Mt7921Only
+#define RecoveryArgs "-RequireMt7921"
+#else
+#define RecoveryArgs ""
+#endif
 
 [Setup]
 AppId={{6C1F2E7A-4B8E-4E57-9C61-5E2B1D0A9F31}
+#ifdef Mt7921Only
+AppName=nekodrop MT7921 AirDrop
+AppPublisher=chanhw3 (personal build)
+#else
 AppName=nekodrop
-AppVersion={#AppVersion}
 AppPublisher=nekodrop project
+#endif
+AppVersion={#AppVersion}
 DefaultDirName={autopf}\nekodrop
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.19041
+#ifdef Mt7921Only
+OutputBaseFilename=nekodrop-MT7921-AirDrop-Setup
+#else
 #ifdef WpfRollback
 OutputBaseFilename=rollback-wpf-{#AppVersion}-setup
 #else
 OutputBaseFilename=nekodrop-{#AppVersion}-setup
+#endif
 #endif
 OutputDir=..\build
 SolidCompression=yes
@@ -43,6 +57,14 @@ Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "uk"; MessagesFile: "compiler:Languages\Ukrainian.isl"
 
 [CustomMessages]
+MtInstalling=Installing the MT7921 AirDrop driver, firewall rules and recovery service...
+zh.MtInstalling=正在安装 MT7921 AirDrop 驱动、防火墙规则和恢复服务…
+zht.MtInstalling=正在安裝 MT7921 AirDrop 驅動程式、防火牆規則和復原服務…
+#ifdef Mt7921Only
+MtRestoreFailed=Uninstall stopped because Windows Wi-Fi recovery could not be confirmed. Keep the driver and recovery files and retry after checking the log.%n%n%1
+zh.MtRestoreFailed=无法确认 Windows Wi-Fi 已恢复，卸载已停止。请保留驱动和恢复文件，查看日志后重试。%n%n%1
+zht.MtRestoreFailed=無法確認 Windows Wi-Fi 已復原，解除安裝已停止。請保留驅動程式和復原檔案，查看記錄後再試一次。%n%n%1
+#endif
 Mcp=AI assistant (MCP)
 zh.Mcp=AI 助手 (MCP)
 zht.Mcp=AI 助手 (MCP)
@@ -99,16 +121,23 @@ uk.ServiceDisabled=nekodrop оновлено. AirDrop призупинено, б
 
 [Tasks]
 #ifndef WpfRollback
+#ifndef Mt7921Only
 Name: "mcp"; Description: "{cm:Mcp}"
+#endif
 #endif
 Name: "desktop"; Description: "{cm:Desktop}"
 
 [Files]
+#ifdef Mt7921Only
+Source: "..\build\stage\mt7921-airdrop-only"; DestDir: "{tmp}\nekodrop-stage"; Flags: ignoreversion deleteafterinstall
+Source: "..\build\stage\*"; Excludes: "mt7921-airdrop-only,nekodrop-mcp.exe,tap-windows.exe,setup-tap.ps1,nekodrop_winusb.*"; DestDir: "{tmp}\nekodrop-stage"; Flags: recursesubdirs ignoreversion deleteafterinstall
+#else
 #ifdef WpfRollback
 Source: "..\build\stage-wpf\*"; DestDir: "{tmp}\nekodrop-stage"; Flags: recursesubdirs ignoreversion deleteafterinstall
 #else
 Source: "..\build\stage\nekodrop-mcp.exe"; DestDir: "{tmp}\nekodrop-stage"; Tasks: mcp; Flags: ignoreversion deleteafterinstall
 Source: "..\build\stage\*"; Excludes: "nekodrop-mcp.exe"; DestDir: "{tmp}\nekodrop-stage"; Flags: recursesubdirs ignoreversion deleteafterinstall
+#endif
 #endif
 
 [Icons]
@@ -116,8 +145,8 @@ Source: "..\build\stage\*"; Excludes: "nekodrop-mcp.exe"; DestDir: "{tmp}\nekodr
 ; All Start menu entries live in one nekodrop folder (#326).
 Name: "{autoprograms}\nekodrop\nekodrop"; Filename: "{app}\nekodrop.exe"; AppUserModelID: "nekodrop.app"
 Name: "{autodesktop}\nekodrop"; Filename: "{app}\nekodrop.exe"; AppUserModelID: "nekodrop.app"; Tasks: desktop
-; One-click rollback: gives the Wi-Fi card back to Intel's driver (restore.ps1).
-Name: "{autoprograms}\nekodrop\nekodrop - restore Windows Wi-Fi"; Filename: "{app}\restore.cmd"; IconFilename: "{sys}\netshell.dll"; IconIndex: 0
+; One-click rollback to the vendor's driver (restore.ps1).
+Name: "{autoprograms}\nekodrop\nekodrop - restore Windows Wi-Fi"; Filename: "{app}\restore.cmd"; Parameters: "{#RecoveryArgs}"; IconFilename: "{sys}\netshell.dll"; IconIndex: 0
 ; Diagnostic report for bug reports: logs and system details, redacted (report.ps1).
 Name: "{autoprograms}\nekodrop\nekodrop - diagnostic report"; Filename: "{app}\report.cmd"; IconFilename: "{sys}\imageres.dll"; IconIndex: 76
 
@@ -130,23 +159,52 @@ Type: files; Name: "{autoprograms}\nekodrop - diagnostic report.lnk"
 Type: files; Name: "{autoprograms}\nekodrop - enable Clash TUN switching.lnk"
 Type: files; Name: "{autoprograms}\nekodrop - disable Clash TUN switching.lnk"
 
+#ifndef Mt7921Only
 [Run]
 ; Started as the signed-in user: the first start registers the Explorer
 ; "用 nekodrop 发送" menu, Send To and the notification protocol for that user.
 Filename: "{app}\nekodrop.exe"; Parameters: "{code:GetClientParameters}"; Description: "{cm:StartNow}"; Flags: postinstall nowait skipifsilent runasoriginaluser; Check: ShouldLaunchClient
+#endif
 
 [UninstallRun]
 Filename: "{app}\nekodrop-flclash-link.exe"; Parameters: "--disable"; Flags: waituntilterminated skipifdoesntexist runhidden; RunOnceId: "nekodrop-clashegress"
 Filename: "{app}\nekodrop.exe"; Parameters: "--unregister"; Flags: waituntilterminated skipifdoesntexist runhidden; RunOnceId: "nekodrop-unregister"
 ; -Inno keeps the running uninstaller alive and lets Setup remove the shortcuts,
 ; the Add/Remove Programs entry and its own files after uninstall.ps1 returns.
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\uninstall.ps1"" -Target ""{app}"" -Inno"; \
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\uninstall.ps1"" -Target ""{app}"" -Inno {#RecoveryArgs}"; \
   Flags: runhidden waituntilterminated; RunOnceId: "nekodrop-uninstall"
 
 [Code]
 var
   InstallFailed: Boolean;
   ServiceDisabled: Boolean;
+
+#ifdef Mt7921Only
+// usUninstall runs after confirmation and before [UninstallRun]. Returning a
+// nonzero exit code from [UninstallRun] alone cannot veto removal of shortcuts
+// or the uninstall registration. The uninstaller rechecks handback just before
+// cleanup. With no pending owner the engine only verifies Windows owns the card.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  PowerShell, RestoreScript, LogPath: String;
+  Code: Integer;
+begin
+  if CurUninstallStep <> usUninstall then Exit;
+  PowerShell := ExpandConstant('{win}\sysnative\WindowsPowerShell\v1.0\powershell.exe');
+  if not FileExists(PowerShell) then
+    PowerShell := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  RestoreScript := ExpandConstant('{app}\restore.ps1');
+  LogPath := ExpandConstant('{commonappdata}\nekodrop\restore.log');
+  Code := -1;
+  if FileExists(RestoreScript) and FileExists(ExpandConstant('{app}\uninstall.ps1')) then
+    if Exec(PowerShell, '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+            RestoreScript + '" {#RecoveryArgs}', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+      if Code = 0 then Exit;
+  Log(Format('MT7921 handback failed before uninstall (code %d).', [Code]));
+  SuppressibleMsgBox(FmtMessage(CustomMessage('MtRestoreFailed'), [LogPath]), mbError, MB_OK, IDOK);
+  Abort;
+end;
+#endif
 
 function CommandLineHas(const Switch: String): Boolean;
 var
@@ -211,7 +269,11 @@ begin
     if (not ExecAsOriginalUser(Watcher, '--stop', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, WatcherCode)) or
         (WatcherCode <> 0) then
       Log('Could not signal the previous Clash TUN watcher.');
+#ifdef Mt7921Only
+  WizardForm.StatusLabel.Caption := CustomMessage('MtInstalling');
+#else
   WizardForm.StatusLabel.Caption := CustomMessage('Installing');
+#endif
   LogPath := ExpandConstant('{commonappdata}\nekodrop\install.log');
   // The files are copied by now, so the bar stood full and still for the half
   // minute or more the driver, TAP and service take, and looked stuck (#45):
@@ -223,7 +285,11 @@ begin
   try
     if not Exec(PowerShell,
         '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\nekodrop-stage\install.ps1') +
+#ifdef Mt7921Only
+        '" -Target "' + ExpandConstant('{app}') + '" -RequireMt7921 -Modules radar',
+#else
         '" -Target "' + ExpandConstant('{app}') + '" -Modules auto',
+#endif
         '', SW_HIDE, ewWaitUntilTerminated, Code) then
       Code := -1;
   finally
@@ -257,6 +323,9 @@ begin
       Log('NekoDropService is disabled. Skipping client launch.');
       if not WizardSilent then
         SuppressibleMsgBox(CustomMessage('ServiceDisabled'), mbInformation, MB_OK, IDOK);
+#ifdef Mt7921Only
+    end;
+#else
     end
     else if WizardSilent then
     begin
@@ -268,5 +337,6 @@ begin
           ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, Code) then
         Log(Format('Could not start the installed client (error %d).', [Code]));
     end;
+#endif
   end;
 end;

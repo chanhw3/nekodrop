@@ -1,4 +1,8 @@
-# One-click rollback: puts the PC's Wi-Fi back the way Windows had it, whatever
+# The MT7921-only package requires its installed service engine to recover the
+# exact Windows driver. Its emergency path leaves the signed proxy package
+# installed but idle and disables the service until explicitly re-enabled.
+#
+# Standard package rollback: puts the PC's Wi-Fi back the way Windows had it, whatever
 # state nekodrop left it in (service running or crashed, card held by the
 # register proxy or by the shelved kernel driver). Needs nothing from nekodrop
 # itself, so it also works when nekodrop's own files are broken or deleted.
@@ -18,7 +22,7 @@
 # run on a build machine without them. The same check is made below instead,
 # before anything is written.
 # Log: %ProgramData%\nekodrop\restore.log
-param([switch]$Uninstall, [switch]$SelfTest)
+param([switch]$Uninstall, [switch]$SelfTest, [switch]$RequireMt7921)
 $ErrorActionPreference = 'Continue'
 
 # ------------------------------------------------ standalone vendor rollback data
@@ -509,7 +513,8 @@ function Select-VendorInfPackage(
       $path = "$winRoot\INF\$path"
     }
     if (-not (Test-TrustedInfPath $path $Windir)) { continue }
-    $leaf = [IO.Path]::GetFileName($path)
+    # Recorded paths use Windows separators, including in offline recovery tests.
+    $leaf = [IO.Path]::GetFileName($path.Replace('\','/'))
     if (($ProxyInfNames -contains $leaf) -or ($nekodropInfs -contains $leaf)) { continue }
     if (-not (& $PathExists $path)) { continue }
     $txt = & $ReadInfText $path
@@ -568,8 +573,56 @@ function Test-WlanBackupOwner($Index, [string]$InstanceId, [guid]$CurrentGuid) {
   return (Get-ItemPropertyValue -LiteralPath $key -Name PnpInstanceID -ErrorAction SilentlyContinue) -eq $InstanceId
 }
 
+# MT7921 uses the very same per-instance owner check and WLAN recovery as
+# ordinary AirDrop shutdown. Never guess a replacement driver, remove a device
+# or delete a package if the recorded driver cannot be restored.
+function Invoke-Mt7921Handback([string]$Engine) {
+  $ErrorActionPreference = 'Stop'
+  $applets = & $Engine --list
+  if ($LASTEXITCODE -ne 0 -or ($applets -join ' ').Trim() -ne 'airdrop service cli') {
+    throw 'Restore requires the MT7921-only nekodrop engine.'
+  }
+  $svc = Get-Service -Name NekoDropService -ErrorAction Stop
+  Set-Service -Name NekoDropService -StartupType Disabled -ErrorAction Stop
+  if ($svc.Status -notin 'Stopped','StopPending') { $svc.Stop() }
+  $svc.WaitForStatus('Stopped', [TimeSpan]::FromMinutes(3))
+  '   nekodrop service stopped and disabled'
+  & $Engine service --give-back
+  if ($LASTEXITCODE -ne 0) { throw "Could not confirm MT7921 Wi-Fi recovery (exit $LASTEXITCODE)." }
+}
+
 if ($SelfTest) {
   $fail = @()
+  & {
+    $calls = [Collections.Generic.List[string]]::new()
+    function Get-Service {
+      $mock = [pscustomobject]@{ Status='Running' }
+      $mock | Add-Member ScriptMethod Stop { $calls.Add('stop') }
+      $mock | Add-Member ScriptMethod WaitForStatus { $calls.Add("wait $($args[0])") }
+      $mock
+    }
+    function Set-Service($StartupType) { $calls.Add($StartupType) }
+    function MockEngine {
+      $calls.Add(($args -join ' '))
+      $script:LASTEXITCODE = 0
+      if ($args[0] -eq '--list') { $profileOutput }
+      else { $script:LASTEXITCODE = $handoffExit }
+    }
+    $profileOutput = 'airdrop service cli localsend'
+    $handoffExit = 0
+    $failed = $false
+    try { Invoke-Mt7921Handback MockEngine } catch { $failed = $true }
+    if (!$failed -or ($calls -join ',') -ne '--list') { throw 'MT7921 accepted a standard engine' }
+    $profileOutput = 'airdrop service cli'
+    foreach ($handoffExit in 1,0) {
+      $calls.Clear()
+      $failed = $false
+      try { Invoke-Mt7921Handback MockEngine | Out-Null } catch { $failed = $true }
+      if ($failed -ne [bool]$handoffExit -or ($calls -join ',') -ne '--list,Disabled,stop,wait Stopped,service --give-back') {
+        throw 'MT7921 handback did not propagate the engine result'
+      }
+    }
+  }
   $wifiGuid = [guid]'11111111-1111-1111-1111-111111111111'
   if (Test-WlanBackupOwner @{ InstanceId='USB\other'; Interface=$wifiGuid } 'PCI\selected' $wifiGuid) { $fail += 'imported backup belonging to another device' }
   if (-not (Test-WlanBackupOwner @{ Interface=$wifiGuid } 'PCI\selected' $wifiGuid)) { $fail += 'rejected matching legacy backup' }
@@ -892,7 +945,39 @@ $restoreLog = Join-Path $state 'restore.log'
 if ((Test-Path -LiteralPath $restoreLog) -and ((Get-Item -LiteralPath $restoreLog -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
   throw "Refusing reparse point: $restoreLog"
 }
+$mt7921Only = $RequireMt7921 -or (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'mt7921-airdrop-only')) -or
+              (Test-Path -LiteralPath (Join-Path $state 'service-mt7921.json'))
+if ($mt7921Only -and $Uninstall) {
+  # The uninstaller calls this script to finish recovery before it deletes anything.
+  $ErrorActionPreference = 'Stop'
+  & (Join-Path $PSScriptRoot 'uninstall.ps1') -Target $PSScriptRoot -RequireMt7921
+  exit $LASTEXITCODE
+}
 Start-Transcript $restoreLog -Force | Out-Null
+if ($mt7921Only) {
+  $ErrorActionPreference = 'Stop'
+  try {
+    $engine = Join-Path $PSScriptRoot 'nekodrop-engine.exe'
+    foreach ($path in $PSScriptRoot, $engine) {
+      if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing reparse point: $path"
+      }
+    }
+    $serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\NekoDropService'
+    $image = Get-ItemPropertyValue -LiteralPath $serviceKey -Name ImagePath
+    if ($image -ne ('"{0}" service' -f $engine)) {
+      throw 'The registered service belongs to another installation.'
+    }
+    Invoke-Mt7921Handback $engine
+    'MT7921 handback complete. The proxy package remains installed. To resume AirDrop, enable and start nekodrop AirDrop in Services.'
+  } catch {
+    Write-Host "MT7921 recovery could not finish. Keep the driver package and backup. $($_.Exception.Message)"
+    Stop-Transcript | Out-Null
+    exit 1
+  }
+  Stop-Transcript | Out-Null
+  exit 0
+}
 
 '1. Stopping nekodrop'
 $svc = Get-Service NekoDropService -ErrorAction SilentlyContinue
