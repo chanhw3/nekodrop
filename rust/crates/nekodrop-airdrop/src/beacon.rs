@@ -28,6 +28,7 @@ enum Cmd {
     Pulse(u64),
     Hold(bool),
     Mode(bool),
+    Extended(bool),
     Stop,
 }
 
@@ -60,6 +61,7 @@ struct Publication {
     phase: Phase,
     epoch: u64,
     contended: bool,
+    extended: bool,
 }
 
 #[derive(Clone, Default)]
@@ -68,6 +70,10 @@ struct Signal(Arc<Mutex<Publication>>);
 impl Signal {
     fn get(&self) -> Publication {
         *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_extended(&self, value: bool) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).extended = value;
     }
 
     fn update(&self, phase: Phase) {
@@ -191,6 +197,16 @@ impl Beacon {
         self.on && self.phase() == Phase::Waiting
     }
 
+    pub(crate) fn extended(&self) -> bool {
+        self.signal.get().extended
+    }
+
+    pub(crate) fn request_extended(&self, enable: bool) {
+        if MT7921_ONLY && self.on {
+            send(Cmd::Extended(enable));
+        }
+    }
+
     pub fn epoch(&self) -> u64 {
         self.signal.get().epoch
     }
@@ -311,6 +327,7 @@ fn payload_with_nonce(hashes: &Option<String>, recent: &[[u8; 2]]) -> (Vec<u8>, 
 trait Publisher {
     fn phase(&self) -> Phase;
     fn stop(&self);
+    fn try_extended(&self) -> bool { false }
 }
 
 #[cfg(windows)]
@@ -329,6 +346,26 @@ mod win {
         p: BluetoothLEAdvertisementPublisher,
     }
 
+    // Check the actual controller. OS version alone does not tell us whether
+    // the driver exposes extended advertising. Limit the wait on the worker.
+    fn supports_extended() -> bool {
+        use windows::Devices::Bluetooth::BluetoothAdapter;
+        use windows::Foundation::AsyncStatus;
+        let Ok(op) = BluetoothAdapter::GetDefaultAsync() else { return false };
+        let until = Instant::now() + TICK;
+        while op.Status().ok() == Some(AsyncStatus::Started) {
+            if Instant::now() >= until {
+                let _ = op.Cancel();
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if op.Status().ok() != Some(AsyncStatus::Completed) { return false; }
+        let Ok(adapter) = op.GetResults() else { return false };
+        adapter.IsLowEnergySupported().ok() == Some(true)
+            && adapter.IsExtendedAdvertisingSupported().ok() == Some(true)
+    }
+
     impl Publisher for Win {
         fn phase(&self) -> Phase {
             match self.p.Status() {
@@ -339,6 +376,27 @@ mod win {
         }
         fn stop(&self) {
             let _ = self.p.Stop();
+        }
+        fn try_extended(&self) -> bool {
+            if !MT7921_ONLY || !supports_extended() {
+                log::info!("AirDrop: extended BLE unavailable or unconfirmed, keeping standard request");
+                return false;
+            }
+            // Recheck after the asynchronous lookup. Never relinquish a slot
+            // Windows just granted, or start a competing second publisher.
+            if self.phase() != Phase::Waiting || self.p.Stop().is_err() {
+                return false;
+            }
+            let until = Instant::now() + TICK;
+            while self.p.Status().ok() != Some(BluetoothLEAdvertisementPublisherStatus::Stopped) {
+                if Instant::now() >= until { return false; }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Reuse the stopped publisher with the identical AirDrop payload.
+            // Any failure leaves a stopped publisher for normal legacy recovery.
+            self.p.SetUseExtendedAdvertisement(true).is_ok()
+                && self.p.UseExtendedAdvertisement().ok() == Some(true)
+                && self.p.Start().is_ok()
         }
     }
 
@@ -469,6 +527,7 @@ fn run(
             return;
         }
     };
+    let mut tried_extended = false;
     let mut is_looking = looking;
     let mut held = false;
     let standby = (standby_s > 0).then(|| Duration::from_secs(standby_s.min(86400)));
@@ -477,6 +536,7 @@ fn run(
     let mut retry = Instant::now();
     loop {
         let mut requested = None;
+        let mut restore_legacy = false;
         // Commands always interrupt the sleep. No health polling is needed
         // while the publisher is intentionally stopped.
         let tick = if held { Duration::from_secs(60) }
@@ -486,6 +546,19 @@ fn run(
         match rx.recv_timeout(wait) {
             Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(Cmd::Pulse(req_epoch)) => requested = Some(req_epoch),
+            Ok(Cmd::Extended(enable)) => {
+                if !enable {
+                    restore_legacy = signal.get().extended;
+                } else if MT7921_ONLY && !tried_extended && is_looking && !held {
+                    tried_extended = true;
+                    if let Some(p) = publisher.as_ref().filter(|p| p.phase() == Phase::Waiting) {
+                        if p.try_extended() {
+                            signal.set_extended(true);
+                            log::info!("AirDrop: trying extended BLE advertising after a persistent queue");
+                        }
+                    }
+                }
+            }
             Ok(Cmd::Hold(h)) => held = h,
             Ok(Cmd::Mode(l)) => is_looking = l,
             Err(RecvTimeoutError::Timeout) => {}
@@ -494,13 +567,14 @@ fn run(
             if let Some(p) = publisher.take() {
                 p.stop();
                 signal.update(Phase::Paused);
+                signal.set_extended(false);
             }
             continue;
         }
         let observed = publisher.as_ref().map(|p| p.phase());
         if let Some(phase) = observed {
             signal.update(phase);
-            if phase == Phase::Waiting {
+            if phase == Phase::Waiting && !restore_legacy {
                 // Retain our place even on a stale pulse or a standby timer.
                 next_standby = standby.map(|d| Instant::now() + d);
                 continue;
@@ -508,7 +582,7 @@ fn run(
         }
         // Check after observing the publisher so a delayed command cannot
         // interrupt a broadcast that started while we were sleeping.
-        let mut pulse = requested.is_some_and(|e| pulse_needed(e, signal.get().epoch));
+        let mut pulse = restore_legacy || requested.is_some_and(|e| pulse_needed(e, signal.get().epoch));
         if !pulse && !is_looking && next_standby.is_some_and(|t| Instant::now() >= t) {
             pulse = true;
         }
@@ -518,6 +592,10 @@ fn run(
         if pulse {
             if let Some(p) = publisher.take() {
                 p.stop();
+            }
+            if signal.get().extended {
+                log::info!("AirDrop: returning to standard Bluetooth advertising");
+                signal.set_extended(false);
             }
             if observed == Some(Phase::Advertising) {
                 signal.update(Phase::Paused);
@@ -533,7 +611,7 @@ fn run(
                     }
                     Ok(Cmd::Hold(h)) => held = h,
                     Ok(Cmd::Mode(l)) => is_looking = l,
-                    Ok(Cmd::Pulse(_)) | Err(RecvTimeoutError::Timeout) => {}
+                    Ok(Cmd::Pulse(_) | Cmd::Extended(_)) | Err(RecvTimeoutError::Timeout) => {}
                 }
             }
             if stop {
@@ -562,6 +640,7 @@ fn run(
         p.stop();
     }
     signal.update(Phase::Unavailable);
+    signal.set_extended(false);
 }
 
 #[cfg(test)]
@@ -576,6 +655,7 @@ mod unit_tests {
         stopped: Sender<Publication>,
     }
     impl Publisher for ScriptedPublisher {
+        fn try_extended(&self) -> bool { true }
         fn phase(&self) -> Phase {
             let previous = self.signal.get();
             if previous.phase == Phase::Waiting {
@@ -610,6 +690,21 @@ mod unit_tests {
         assert!(stopped_rx.try_recv().is_err());
         assert_eq!(signal.get().phase, Phase::Unavailable);
         at_stop
+    }
+
+    #[test]
+    fn mt7921_extended_only_switches_a_waiting_publisher() {
+        if !MT7921_ONLY { return; }
+        let last = scripted_search(
+            vec![Phase::Waiting, Phase::Waiting, Phase::Waiting, Phase::Advertising],
+            &[Cmd::Extended(true), Cmd::Mode(true)],
+        );
+        assert!(last.extended && last.contended && last.phase == Phase::Advertising);
+        let granted = scripted_search(
+            vec![Phase::Waiting, Phase::Advertising, Phase::Advertising],
+            &[Cmd::Extended(true)],
+        );
+        assert!(!granted.extended && granted.phase == Phase::Advertising);
     }
 
     #[test]

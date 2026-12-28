@@ -1,6 +1,36 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Restrictions for the personal AirDrop-only build. Leave radio policy to the service.
 use crate::{modules::Modules, settings::Settings};
+use std::{net::Ipv6Addr, sync::LazyLock};
+
+// Match only the live OWL INFO line emitted by WinAWDL's neighbor_add_rfc4291.
+// Rebuild the address from the MAC rather than accepting a destination from text.
+pub(crate) fn awdl_neighbor(line: &str) -> Option<(Ipv6Addr, u32)> {
+    static NEIGHBOR: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"\Aawdld: (?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9] INFO : peer ",
+            r"([0-9a-f]{2}(?::[0-9a-f]{2}){5}) is reachable at ",
+            r"(fe80::[0-9a-f:]{7,19})%([1-9][0-9]{0,9})\z",
+        )).expect("valid WinAWDL neighbor format")
+    });
+    let fields = NEIGHBOR.captures(line)?;
+    let scope = fields[3].parse::<i32>().ok()?; // WinAWDL prints a positive int.
+    let mut mac = [0u8; 6];
+    hex::decode_to_slice(fields[1].replace(':', ""), &mut mac).ok()?;
+    if mac == [0; 6] || mac[0] & 1 != 0 {
+        return None;
+    }
+    let [a, b, c, d, e, f] = mac;
+    let x = u16::from_be_bytes([a ^ 2, b]);
+    let y = u16::from_be_bytes([c, 0xff]);
+    let z = u16::from_be_bytes([0xfe, d]);
+    let w = u16::from_be_bytes([e, f]);
+    // The daemon prints four explicit %x words, even when the first is zero.
+    if &fields[2] != format!("fe80::{x:x}:{y:x}:{z:x}:{w:x}").as_str() {
+        return None;
+    }
+    Some((Ipv6Addr::new(0xfe80, 0, 0, 0, x, y, z, w), scope as u32))
+}
 
 pub(crate) fn allowed_module(id: &str) -> bool {
     // Restrict optional modules to local presentation features.
@@ -35,6 +65,26 @@ mod tests {
     use super::*;
     use crate::{persistence::AppPaths, runtime::CoreRuntime, MT7921_ONLY};
     use serde_json::json;
+
+    #[test]
+    fn mt7921_neighbor_requires_exact_live_line_and_matching_modified_eui64() {
+        let line = "awdld: 12:24:39 INFO : peer 12:34:56:78:9a:bc is reachable at fe80::1034:56ff:fe78:9abc%16";
+        assert_eq!(awdl_neighbor(line), Some(("fe80::1034:56ff:fe78:9abc".parse().unwrap(), 16)));
+        let zero_word = "awdld: 00:00:00 INFO : peer 02:00:12:34:56:78 is reachable at fe80::0:12ff:fe34:5678%1";
+        assert_eq!(awdl_neighbor(zero_word), Some(("fe80::12ff:fe34:5678".parse().unwrap(), 1)));
+        for bad in [
+            format!("radio: {line}"), format!("{line}\n"), format!("{line} extra"),
+            line.replace("12:24:39", "24:00:00"), line.replace("INFO :", "DEBUG:"),
+            line.replace("peer ", "peer\n"), line.replace("12:34:56", "12:34:55"),
+            line.replace("fe80::", "2001::"), line.replace("fe80::", "ff02::"),
+            line.replace("fe78", "fe79"), line.replace("%16", ""), line.replace("%16", "%0"),
+            line.replace("%16", "%+2"), line.replace("%16", "%01"), line.replace("%16", "%2147483648"),
+            line.replace("12:34:56", "13:34:56").replace("1034", "1134"),
+            "awdld: 12:24:39 INFO : peer 00:00:00:00:00:00 is reachable at fe80::200:ff:fe00:0%1".into(),
+        ] {
+            assert!(awdl_neighbor(&bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn mt7921_profile_keeps_airdrop_preferences_and_requires_confirmation() {

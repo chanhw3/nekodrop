@@ -175,6 +175,7 @@ impl CoreRuntime {
 
     fn listen_service_events(&mut self, mut rx: broadcast::Receiver<Value>) {
         let events = self.events.clone();
+        let hosts = self.hosts.clone();
         self.event_listener = Some(tokio::spawn(async move {
             loop {
                 match rx.recv().await {
@@ -183,6 +184,18 @@ impl CoreRuntime {
                             .get("event")
                             .and_then(Value::as_str)
                             .unwrap_or("event");
+                        if crate::MT7921_ONLY && ev_name == "log" {
+                            if let Some((address, scope)) = frame["line"].as_str().and_then(crate::mt7921::awdl_neighbor) {
+                                // A transient mDNS hint, never a discovered peer or plugin event.
+                                let worker = hosts.lock().unwrap().protocols.get("airdrop").cloned();
+                                if let Some(worker) = worker {
+                                    let _ = worker.submit(&json!({
+                                        "do":"awdl_neighbor", "address":address.to_string(), "scope":scope
+                                    }));
+                                }
+                                continue;
+                            }
+                        }
                         let _ = events.send(json!({
                             "event": format!("service.{ev_name}"),
                             "data": frame,
@@ -690,6 +703,10 @@ mod tests {
         fn notify_service_state(&self, state: &Value) {
             self.0.lock().unwrap().push(state.to_string());
         }
+        fn submit(&self, cmd: &Value) -> Result<(), String> {
+            self.0.lock().unwrap().push(cmd.to_string());
+            Ok(())
+        }
     }
 
     fn spec(probe: Arc<Probe>) -> ProtocolSpec {
@@ -706,6 +723,35 @@ mod tests {
         }
     }
 
+
+    #[tokio::test]
+    async fn mt7921_neighbor_hint_is_private_to_the_live_airdrop_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::new(tmp.path(), tmp.path());
+        fs::write(&paths.settings, "{}").unwrap();
+        let probe = Arc::new(Probe::default());
+        let mut air = spec(probe.clone());
+        air.name = "airdrop".into();
+        air.enabled = Box::new(|_| true);
+        let mut rt = CoreRuntime::new(paths, vec![air]);
+        probe.0.lock().unwrap().clear();
+        let mut events = rt.subscribe();
+        let (tx, rx) = broadcast::channel(4);
+        rt.listen_service_events(rx);
+        let line = "awdld: 12:24:39 INFO : peer 12:34:56:78:9a:bc is reachable at fe80::1034:56ff:fe78:9abc%16";
+        tx.send(json!({"event":"log","line":line})).unwrap();
+        tx.send(json!({"event":"other","line":line})).unwrap();
+        let next = timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap();
+        if crate::MT7921_ONLY {
+            assert_eq!(next["event"], "service.other");
+            let cmd = json!({"do":"awdl_neighbor","address":"fe80::1034:56ff:fe78:9abc","scope":16});
+            assert_eq!(*probe.0.lock().unwrap(), vec![cmd.to_string()]);
+        } else {
+            assert_eq!(next["event"], "service.log");
+            assert!(probe.0.lock().unwrap().is_empty());
+        }
+        rt.shutdown().await;
+    }
 
     #[tokio::test]
     async fn windows_network_mode_blocks_only_airdrop_and_preserves_settings() {

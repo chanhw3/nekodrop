@@ -146,7 +146,76 @@ struct SelectedPeer {
     route: sender::Route,
 }
 
+/// A live AWDL neighbour is a possible mDNS destination, never a receiver
+/// identity. Keep only fresh link-local candidates, without persisting them.
+#[derive(Default)]
+struct AwdlNeighbors {
+    pending: std::collections::VecDeque<(std::net::SocketAddrV6, Instant)>,
+    last: Option<Instant>,
+    sent: u8,
+}
+
+impl AwdlNeighbors {
+    fn add(&mut self, addr: Ipv6Addr, scope: u32, now: Instant) {
+        if scope == 0 || !addr.is_unicast_link_local() || self.sent >= 6 {
+            return;
+        }
+        let peer = std::net::SocketAddrV6::new(addr, crate::mdns::PORT, 0, scope);
+        self.pending.retain(|(p, t)| p != &peer && now.duration_since(*t) < Duration::from_secs(8));
+        if self.pending.len() < 4 {
+            self.pending.push_back((peer, now));
+        }
+    }
+
+    fn take(&mut self, scope: u32, own: Option<Ipv6Addr>, now: Instant) -> Option<std::net::SocketAddrV6> {
+        if self.sent >= 6 || self.last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)) {
+            return None;
+        }
+        while let Some((peer, at)) = self.pending.pop_front() {
+            if now.duration_since(at) < Duration::from_secs(8) && peer.scope_id() == scope
+                && own.is_some_and(|address| address != *peer.ip())
+            {
+                self.last = Some(now);
+                self.sent += 1;
+                return Some(peer);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mt7921_neighbor_queries_are_local_fresh_and_limited() {
+    let mut q = AwdlNeighbors::default();
+    let now = Instant::now();
+    let own: Ipv6Addr = "fe80::1".parse().unwrap();
+    let other = "fe80::2".parse().unwrap();
+    for bad in [Ipv6Addr::LOCALHOST, Ipv6Addr::UNSPECIFIED, "ff02::fb".parse().unwrap(), "2001:db8::1".parse().unwrap()] {
+        q.add(bad, 16, now);
+    }
+    assert!(q.pending.is_empty());
+    q.add(own, 16, now);
+    q.add(other, 15, now);
+    assert!(q.take(16, Some(own), now).is_none());
+    q.add(other, 16, now);
+    let later = now + Duration::from_secs(9);
+    assert!(q.take(16, Some(own), later).is_none());
+    for i in 0..6 {
+        let at = later + Duration::from_secs(i * 2);
+        q.add(other, 16, at);
+        q.add(other, 16, at);
+        let peer = q.take(16, Some(own), at).unwrap();
+        assert_eq!((peer.ip(), peer.port(), peer.scope_id()), (&other, 5353, 16));
+        assert!(q.pending.is_empty());
+        q.add(other, 16, at);
+        assert!(q.take(16, Some(own), at).is_none());
+    }
+    assert!(q.take(16, Some(own), later + Duration::from_secs(12)).is_none());
+}
+
 struct Inner {
+    awdl_neighbors: AwdlNeighbors,
     peers: HashMap<String, Peer>,
     shy_said: usize,
     hold_until: HashMap<String, Instant>,
@@ -179,6 +248,7 @@ struct Inner {
 impl Inner {
     fn new() -> Self {
         Inner {
+            awdl_neighbors: AwdlNeighbors::default(),
             peers: HashMap::new(),
             shy_said: 0,
             hold_until: HashMap::new(),
@@ -555,6 +625,16 @@ impl Looking {
         }
     }
 
+    pub(crate) fn awdl_neighbor(&self, addr: Ipv6Addr, scope: u32) {
+        // The service can hear a peer just before Windows assigns awdl0 an
+        // address. The browser checks the active interface again before use.
+        if self.fixed.is_none() && self.wanted.load(Ordering::Acquire)
+            && self.scope.is_none_or(|active| scope == active)
+        {
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).awdl_neighbors.add(addr, scope, Instant::now());
+        }
+    }
+
     pub fn set_keep_beacon_during_transfer(&self, keep: bool) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.keep_beacon_during_transfer = keep;
@@ -630,13 +710,8 @@ impl Looking {
             };
             b
         };
-        if beacon.repulse() {
-            forget_failures(&self.inner);
-            log::info!("Bluetooth beacon re-pulsed ({reason})");
-            true
-        } else {
-            false
-        }
+        let keep = beacon.preserve_slot() && beacon.phase() == Phase::Advertising;
+        refresh_discovery(&self.inner, reason, keep, || beacon.repulse())
     }
 
     pub async fn link(&mut self, scope: Option<u32>) {
@@ -703,6 +778,7 @@ impl Looking {
                     .map(|(k, _)| k.clone())
                     .collect();
                 g.peers.clear();
+                g.awdl_neighbors = AwdlNeighbors::default();
                 g.shy_said = 0;
                 list
             };
@@ -765,6 +841,25 @@ fn rotate_before_nrpa(inner: &Arc<Mutex<Inner>>) -> bool {
     false
 }
 
+// Returning from Windows settings can trigger look_again just after Windows
+// grants a queued slot. Refresh mDNS without giving that slot back.
+fn refresh_discovery(
+    inner: &Arc<Mutex<Inner>>,
+    reason: &str,
+    preserve_slot: bool,
+    repulse: impl FnOnce() -> bool,
+) -> bool {
+    if preserve_slot && matches!(reason, "look_again" | "no_answer") {
+        log::info!("Refreshing AirDrop discovery while keeping the Bluetooth advertising slot ({reason})");
+    } else if repulse() {
+        log::info!("Bluetooth beacon re-pulsed ({reason})");
+    } else {
+        return false;
+    }
+    forget_failures(inner);
+    true
+}
+
 /// Retry a bounded search or a change to the peer list.
 fn wake_again_unanswered(inner: &Arc<Mutex<Inner>>) {
     let now = Instant::now();
@@ -777,13 +872,61 @@ fn wake_again_unanswered(inner: &Arc<Mutex<Inner>>) {
         g.last_repulse = Some(now);
         b
     };
-    if beacon.preserve_slot() {
-        // Repeat mDNS discovery without surrendering a hard-won Windows slot.
-        forget_failures(inner);
-        log::info!("Refreshing AirDrop discovery while keeping the Bluetooth advertising slot");
-    } else if beacon.repulse() {
-        forget_failures(inner);
-        log::info!("Bluetooth beacon re-pulsed (no_answer)");
+    refresh_discovery(inner, "no_answer", beacon.preserve_slot(), || beacon.repulse());
+}
+
+/// One bounded trial per search, only when the radar is empty. Advertising
+/// support is checked independently on the WinRT worker. No format change
+/// should interrupt a receiver that has already responded.
+#[derive(Default)]
+struct ExtendedTrial {
+    waiting_since: Option<Instant>,
+    requested: Option<Instant>,
+    finished: bool,
+}
+
+impl ExtendedTrial {
+    fn next(&mut self, now: Instant, phase: Option<Phase>, extended: bool, idle: bool) -> Option<bool> {
+        if self.finished { return None; }
+        if let Some(requested) = self.requested {
+            if extended && idle {
+                let limit = if phase == Some(Phase::Advertising) { 25 } else { 8 };
+                if now.duration_since(requested) >= Duration::from_secs(limit) {
+                    self.finished = true;
+                    return Some(false);
+                }
+            }
+        } else if idle && phase == Some(Phase::Waiting) {
+            let since = self.waiting_since.get_or_insert(now);
+            if now.duration_since(*since) >= Duration::from_secs(12) {
+                self.requested = Some(now);
+                return Some(true);
+            }
+        } else {
+            self.waiting_since = None;
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mt7921_trial_only_after_persistent_wait_and_never_during_transfers() {
+    use Phase::{Advertising, Waiting};
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    for (phase, limit) in [(Waiting, 8), (Advertising, 25)] {
+        let mut trial = ExtendedTrial::default();
+        assert_eq!(trial.next(start, Some(Waiting), false, true), None);
+        assert_eq!(trial.next(at(10), Some(Advertising), false, true), None);
+        assert_eq!(trial.next(at(12), Some(Waiting), false, true), None);
+        assert_eq!(trial.next(at(24), Some(Waiting), false, false), None);
+        assert_eq!(trial.next(at(25), Some(Waiting), false, true), None);
+        assert_eq!(trial.next(at(37), Some(Waiting), false, true), Some(true));
+        assert_eq!(trial.next(at(36 + limit), Some(phase), true, true), None);
+        assert_eq!(trial.next(at(37 + limit), Some(phase), true, false), None);
+        assert_eq!(trial.next(at(38 + limit), Some(phase), true, true), Some(false));
+        assert_eq!(trial.next(at(80), Some(Waiting), false, true), None);
     }
 }
 
@@ -853,6 +996,7 @@ async fn run_looking(
     let mut retry_beacon = None::<Instant>;
     let mut beacon_failures = 0u32;
     let mut reported_phase = None;
+    let mut trial = ExtendedTrial::default();
     let mut seen_pulse = 0;
     let mut reverse_hints = incoming.reverse_hint.subscribe();
     let mut last_direct = None::<Instant>;
@@ -890,7 +1034,7 @@ async fn run_looking(
                 let status = looking_status(phase, &reason);
                 let waiting = status["waiting"] == true;
                 events.say("looking", status);
-                reported_phase = Some(phase);
+                reported_phase = Some((phase, false));
                 if leased {
                     // The worker owns the WinRT request even when it is queued.
                     // Do not start a second acquisition or a second retry timer.
@@ -912,7 +1056,7 @@ async fn run_looking(
         if *stop_rx.borrow() {
             break;
         }
-        let (phase, restarted) = {
+        let (phase, restarted, beacon, idle) = {
             let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
             let live = g.beacon.as_ref().filter(|b| b.on);
             let phase = live.map(|b| b.phase());
@@ -925,15 +1069,21 @@ async fn run_looking(
                 g.expect_answer(now);
             }
             let restarted = epoch.is_some_and(|e| g.observe_epoch(&mut seen_beacon_epoch, e, now));
-            (phase, first || restarted)
+            let idle = !uploading && g.peers.is_empty() && !g.beacon_held
+                && !g.beacon_yield_suppressed && !g.transfers.values().any(|t| t.strong_count() > 0)
+                && !g.hold_until.values().any(|&until| now < until);
+            (phase, first || restarted, g.beacon.clone(), idle)
         };
         if restarted {
             seen_pulse = forget_failures(&inner);
             browser.reset_pacing();
         }
-        if let Some(phase) = phase.filter(|p| *p != Phase::Paused && Some(*p) != reported_phase) {
-            reported_phase = Some(phase);
-            events.say("looking", looking_status(phase, ""));
+        let extended = beacon.as_ref().is_some_and(|b| b.extended());
+        if let Some(phase) = phase.filter(|p| *p != Phase::Paused && Some((*p, extended)) != reported_phase) {
+            reported_phase = Some((phase, extended));
+            let mut status = looking_status(phase, "");
+            if extended { status["extended"] = serde_json::json!(true); }
+            events.say("looking", status);
         }
         // #431: an interface that stopped working lists nobody; its old peers
         // go away instead of being probed over a dead link.
@@ -947,6 +1097,12 @@ async fn run_looking(
                 .map(|(a, (heard, p))| (a.to_string(), (a, p, heard)))
                 .collect()
         };
+        let idle_search = idle && located.is_empty() && !incoming.busy() && !browser.link_faulted();
+        if option_env!("NEKODROP_MT7921_ONLY").is_some() {
+            if let Some(enable) = trial.next(Instant::now(), phase, extended, idle_search) {
+                if let Some(b) = &beacon { b.request_extended(enable); }
+            }
+        }
         // #694: a phone can reach our listener while multicast discovery is
         // silent. Ask for its service, not its ephemeral TCP source port.
         // Only normal mDNS records and /Discover may populate the radar.
@@ -956,6 +1112,21 @@ async fn run_looking(
                 && last_direct.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
             {
                 last_direct = Some(Instant::now());
+                browser.ask_recent_sender(peer).await;
+            }
+        }
+        // Ask a recently synchronized AWDL peer for the AirDrop service
+        // when Windows cannot advertise. The usual mDNS and /Discover
+        // checks still own the radar. Never query the LAN or a VPN.
+        if option_env!("NEKODROP_MT7921_ONLY").is_some() && idle_search
+            && matches!(phase, Some(Phase::Waiting | Phase::Unavailable))
+            && last_direct.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            let peer = inner.lock().unwrap_or_else(|e| e.into_inner())
+                .awdl_neighbors.take(scope, browser.own(), Instant::now());
+            if let Some(peer) = peer {
+                last_direct = Some(Instant::now());
+                log::info!("AirDrop: asking a current AWDL neighbor for its mDNS service");
                 browser.ask_recent_sender(peer).await;
             }
         }
@@ -1666,6 +1837,24 @@ async fn finish_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mt7921_foreground_refresh_preserves_a_contended_advertising_slot() {
+        let mut g = Inner::new();
+        let mut pending = peer();
+        pending.fail_count = 3;
+        g.peers.insert("pending".into(), pending);
+        let inner = Arc::new(Mutex::new(g));
+        for reason in ["look_again", "no_answer"] {
+            assert!(refresh_discovery(&inner, reason, true, || panic!("lost slot")));
+        }
+        // Ordinary searches and transfer recovery still require a real pulse.
+        assert!(!refresh_discovery(&inner, "look_again", false, || false));
+        assert!(!refresh_discovery(&inner, "send_refused", true, || false));
+        let g = inner.lock().unwrap();
+        assert_eq!(g.pulse_gen, 2);
+        assert_eq!(g.peers["pending"].fail_count, 0);
+    }
 
     #[test]
     fn discovery_only_backs_off_for_recent_payload_not_offer_or_post_send_hold() {

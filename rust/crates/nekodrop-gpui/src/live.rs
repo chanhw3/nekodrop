@@ -88,6 +88,7 @@ pub struct Snapshot {
     pub air_link: bool,
     pub air_beacon: Option<bool>,
     pub air_beacon_queued: bool,
+    pub air_beacon_extended: bool,
     pub error: String,
     pub files: Vec<String>,
     pub default_dispatch:Value,
@@ -364,6 +365,7 @@ impl Snapshot {
         self.air_link = false;
         self.air_beacon = None;
         self.air_beacon_queued = false;
+        self.air_beacon_extended = false;
     }
 
     // A running worker alone proves neither a usable AWDL link nor a BLE advertisement.
@@ -373,6 +375,7 @@ impl Snapshot {
             Some("link" | "ready" | "fatal") => self.reset_mt7921_discovery(),
             Some("looking") => {
                 self.air_beacon = if data["on"] == true { data["beacon"].as_bool() } else { None };
+                self.air_beacon_extended = self.air_beacon.is_some() && data["extended"] == true;
                 self.air_beacon_queued = self.air_beacon == Some(false) && data["waiting"] == true;
             }
             _ => {}

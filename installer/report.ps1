@@ -17,7 +17,8 @@ param(
   [string]$UserData = '',
   [string]$UserName = '',
   [switch]$NoOpen,
-  [switch]$SelfTest
+  [switch]$SelfTest,
+  [ValidateSet('unknown', 'off', 'on')][string]$NearbySharingPref = 'unknown'
 )
 $ErrorActionPreference = 'Continue'
 Set-StrictMode -Off
@@ -245,6 +246,62 @@ function Get-ServiceConfigName([bool]$mt7921Only) {
   return 'service.json'
 }
 
+# Read the user's Nearby sharing preference, not whether Windows is currently
+# advertising. Missing settings and unrecognized values are inconclusive.
+function Format-NearbySharingPreference($value) {
+  if ($value -is [int]) {
+    if ($value -eq 0) { return 'off' }
+    if ($value -in 1, 2) { return 'on' }
+  }
+  return 'unknown'
+}
+
+function Wait-BluetoothResult($operation, [type]$resultType) {
+  # Windows PowerShell 5.1 projects IAsyncOperation<T> through .NET Framework.
+  $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.IsGenericMethodDefinition -and $_.GetParameters().Count -eq 1 -and
+    $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+  } | Select-Object -First 1
+  $task = $asTask.MakeGenericMethod($resultType).Invoke($null, @($operation))
+  if ($task.Wait(2000)) { return $task.Result }
+}
+
+function Format-BluetoothCapability($adapter, [string]$property) {
+  # An older Windows release can lack one property while exposing the others.
+  try {
+    $value = $adapter.$property
+    if ($value -is [bool]) {
+      if ($value) { return 'yes' }
+      return 'no'
+    }
+  } catch { }
+  return 'unknown'
+}
+
+function Format-BluetoothStatus($adapter, [string]$radioState) {
+  if ($radioState -notin 'On', 'Off', 'Disabled') { $radioState = 'unknown' }
+  "- Default Bluetooth radio: $radioState"
+  "- Bluetooth LE supported: $(Format-BluetoothCapability $adapter 'IsLowEnergySupported')"
+  "- LE peripheral role supported: $(Format-BluetoothCapability $adapter 'IsPeripheralRoleSupported')"
+  "- Extended advertising supported: $(Format-BluetoothCapability $adapter 'IsExtendedAdvertisingSupported')"
+}
+
+function Get-Mt7921BluetoothStatus {
+  $adapter = $null
+  $radioState = 'unknown'
+  try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime -ErrorAction Stop
+    $adapterType = [Windows.Devices.Bluetooth.BluetoothAdapter, Windows.Devices.Bluetooth, ContentType=WindowsRuntime]
+    $adapter = Wait-BluetoothResult ($adapterType::GetDefaultAsync()) $adapterType
+    if ($null -ne $adapter) {
+      $radioType = [Windows.Devices.Radios.Radio, Windows.Devices.Radios, ContentType=WindowsRuntime]
+      $radio = Wait-BluetoothResult ($adapter.GetRadioAsync()) $radioType
+      if ($null -ne $radio) { $radioState = [string]$radio.State }
+    }
+  } catch { } # No WinRT, access denied or no controller. Do not log identifiers or exceptions.
+  Format-BluetoothStatus $adapter $radioState
+}
+
 function Select-SupportedWifiCard($Devices, [bool]$mt7921Only = $false) {
   $fallback = $null
   foreach ($dev in $Devices) {
@@ -345,6 +402,7 @@ function Get-DiscoverySummary($attemptLines, $engineLines, [bool]$noClientLog = 
   $currentEngineSeen = $false
   $stages = [ordered]@{ 'AirDrop IPv6 link' = ''; 'AirDrop listener' = ''; 'Bluetooth beacon' = '' }
   $changes = New-Object 'System.Collections.Generic.List[string]'
+  $directQuestions = 0
   $noAnswer = 0
   $peerAt = $null
   foreach ($e in @($engineLines)) {
@@ -358,6 +416,7 @@ function Get-DiscoverySummary($attemptLines, $engineLines, [bool]$noClientLog = 
     $currentEngineSeen = $true
     $body = $Matches[4]
     if (-not $body.StartsWith('{')) {
+      if ($body -match 'AirDrop: asking a current AWDL neighbor for its mDNS service$') { $directQuestions++ }
       if (-not $peerAt -and $body -match 'does not answer yet') { $noAnswer++ }
       continue
     }
@@ -383,6 +442,7 @@ function Get-DiscoverySummary($attemptLines, $engineLines, [bool]$noClientLog = 
       elseif ($item.waiting -is [bool] -and $item.waiting) { $status = 'waiting for a free advertising slot' }
       elseif ($item.beacon) { $status = 'advertising' }
       else { $status = 'unavailable' }
+      if ($item.on -and $item.extended -is [bool] -and $item.extended) { $status = "extended BLE - $status" }
     } else { continue }
     if ($stages[$label] -ne $status) {
       $changes.Add("| $label | +$([int]($t - $t0).TotalSeconds) s | $status |")
@@ -402,6 +462,7 @@ function Get-DiscoverySummary($attemptLines, $engineLines, [bool]$noClientLog = 
   $engineRow = if ($peerAt) { "| AirDrop engine: first device listed | +$([int][Math]::Round(($peerAt - $t0).TotalSeconds)) s | after $noAnswer ""does not answer yet"" timeouts |" }
                elseif ($engineLines -and -not $currentEngineSeen) { '| AirDrop engine: first device listed | - | no dated lines for this start; discovery unknown |' }
                else { "| AirDrop engine: first device listed | - | none since this start; $noAnswer ""does not answer yet"" timeouts |" }
+  if ($directQuestions) { $rows += "| AWDL neighbor service queries | - | $directQuestions attempted |" }
   $rows += $engineRow
   return $rows
 }
@@ -685,6 +746,24 @@ if ($SelfTest) {
   $be211On7740 = [pscustomobject]@{ InstanceId = 'PCI\VEN_8086&DEV_7740&SUBSYS_01108086'; FriendlyName = $be211.FriendlyName }
   $generic7740 = [pscustomobject]@{ InstanceId = 'PCI\VEN_8086&DEV_7740&SUBSYS_01108086'; FriendlyName = 'Intel(R) Wi-Fi 7 (CNVi)' }
   if ((Select-SupportedWifiCard @($be200)) -ne $be200) { $fail += 'BE200 missing from supported card summary' }
+  $controller = [pscustomobject]@{
+    IsLowEnergySupported = $true
+    IsPeripheralRoleSupported = $false
+    IsExtendedAdvertisingSupported = 'false'
+    DeviceId = 'private identifier'
+  }
+  $ble = (Format-BluetoothStatus $controller 'On') -join ' '
+  if (-not $ble.Contains('Default Bluetooth radio: On') -or -not $ble.Contains('Bluetooth LE supported: yes') -or
+      -not $ble.Contains('LE peripheral role supported: no') -or -not $ble.Contains('Extended advertising supported: unknown') -or
+      $ble.Contains('private identifier')) { $fail += 'Bluetooth capability flags must be literal booleans' }
+  if (@(Format-BluetoothStatus $null 'unrecognized' | Where-Object { $_ -match ': unknown$' }).Count -ne 4) {
+    $fail += 'unavailable Bluetooth controller must not imply lack of support'
+  }
+  if ((Format-NearbySharingPreference 0) -ne 'off' -or (Format-NearbySharingPreference 1) -ne 'on' -or
+      (Format-NearbySharingPreference 2) -ne 'on' -or (Format-NearbySharingPreference 3) -ne 'unknown' -or
+      (Format-NearbySharingPreference $null) -ne 'unknown' -or (Format-NearbySharingPreference '0') -ne 'unknown') {
+    $fail += 'Nearby sharing preference must use only recognized DWORD values'
+  }
   $mt7921 = [pscustomobject]@{ InstanceId = 'PCI\VEN_14C3&DEV_7961&SUBSYS_796114C3\4&1'; FriendlyName = 'MediaTek MT7921' }
   if ((Get-ServiceConfigName $true) -ne 'service-mt7921.json' -or (Get-ServiceConfigName $false) -ne 'service.json' -or
       (Select-SupportedWifiCard @($be200, $mt7921) $true) -ne $mt7921 -or (Select-SupportedWifiCard @($be200) $true)) {
@@ -794,6 +873,8 @@ if ($SelfTest) {
     $fail += 'AirDrop discovery must distinguish a working link from a queued Bluetooth publisher'
   }
   $session += @(
+    '16:30:18.000 INFO AirDrop: asking a current AWDL neighbor for its mDNS service',
+    '16:30:19.000 {"event":"looking","on":true,"beacon":true,"extended":true}',
     '16:30:20.000 {"event":"looking","on":true,"beacon":true}',
     '16:30:21.000 {"name":"private text", "event" : "peer"}',
     '16:30:30.000 {"event":"looking","on":false}',
@@ -801,7 +882,8 @@ if ($SelfTest) {
     '16:30:30.000 {"event":"link","up":false}'
   )
   $timeline = (Get-DiscoverySummary $mtk $session) -join [Environment]::NewLine
-  foreach ($expected in '| Bluetooth beacon | +17 s | advertising |', '| AirDrop engine: first device listed | +18 s |',
+  foreach ($expected in '| AWDL neighbor service queries | - | 1 attempted |', '| Bluetooth beacon | +16 s | extended BLE - advertising |',
+                        '| Bluetooth beacon | +17 s | advertising |', '| AirDrop engine: first device listed | +18 s |',
                         '| Bluetooth beacon | +27 s | search stopped |', '| AirDrop listener | +27 s | off |',
                         '| AirDrop IPv6 link | +27 s | down |') {
     if (-not $timeline.Contains($expected)) { $fail += "AirDrop timeline missing $expected" }
@@ -919,6 +1001,22 @@ if ($SelfTest) {
 }
 
 # --------------------------------------------------------------- elevation
+$app = $PSScriptRoot
+# Downloaded on its own (for an older nekodrop): the installed copy's folder.
+if (-not ((Test-Path (Join-Path $app 'nekodrop-engine.exe')) -or (Test-Path (Join-Path $app 'nekodrop-service-rs.exe')) -or (Test-Path (Join-Path $app 'NekoDropService.exe')))) { $app = Join-Path $env:ProgramFiles 'nekodrop' }
+# Settings are separate, but the two builds still share service.log and engine.log.
+# A leftover settings file from an earlier install cannot identify the current build.
+$mt7921Only = Test-Path -LiteralPath (Join-Path $app 'mt7921-airdrop-only') -PathType Leaf
+
+# Capture HKCU before the UAC prompt, which may run the report as a different
+# administrator. Pass only the normalized value, even when the lookup fails.
+if ($mt7921Only -and -not $PSBoundParameters.ContainsKey('NearbySharingPref') -and
+    (-not $UserData -or $UserData -eq $env:LOCALAPPDATA)) {
+  try {
+    $pref = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\CDP', 'NearShareChannelUserAuthzPolicy', $null)
+    $NearbySharingPref = Format-NearbySharingPreference $pref
+  } catch { $NearbySharingPref = 'unknown' }
+}
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
   [Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
@@ -927,6 +1025,7 @@ if (-not $isAdmin) {
   $desk = [Environment]::GetFolderPath('Desktop')
   $argLine = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -OutDir `"$desk`" " +
              "-UserData `"$env:LOCALAPPDATA`" -UserName `"$env:USERNAME`""
+  if ($mt7921Only) { $argLine += " -NearbySharingPref $NearbySharingPref" }
   if ($NoOpen) { $argLine += ' -NoOpen' }
   try { Start-Process powershell.exe -ArgumentList $argLine -Verb RunAs | Out-Null }
   catch { Write-Host 'nekodrop: the diagnostic report needs administrator rights.' }
@@ -942,12 +1041,6 @@ try { $profileName = Split-Path (Split-Path (Split-Path $UserData -Parent) -Pare
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 
 $state = Join-Path $env:ProgramData 'nekodrop'
-$app = $PSScriptRoot
-# Downloaded on its own (for an older nekodrop): the installed copy's folder.
-if (-not ((Test-Path (Join-Path $app 'nekodrop-engine.exe')) -or (Test-Path (Join-Path $app 'nekodrop-service-rs.exe')) -or (Test-Path (Join-Path $app 'NekoDropService.exe')))) { $app = Join-Path $env:ProgramFiles 'nekodrop' }
-# Settings are separate, but the two builds still share service.log and engine.log.
-# A leftover settings file from an earlier install cannot identify the current build.
-$mt7921Only = Test-Path -LiteralPath (Join-Path $app 'mt7921-airdrop-only') -PathType Leaf
 $configName = Get-ServiceConfigName $mt7921Only
 $stamp = Get-Date -Format 'yyyyMMdd-HHmm'
 $reportPath = Join-Path $OutDir "nekodrop-report-$stamp.md"
@@ -1426,8 +1519,14 @@ W ''
 
 W '## Bluetooth'
 W ''
-$bt = @(Try-Get { Get-PnpDevice -PresentOnly -Class Bluetooth -ErrorAction Stop | Where-Object { $_.FriendlyName -notmatch 'Enumerator|RFCOMM|LE Generic|Avrcp|Hands-?free|Audio' } | Select-Object -First 6 } | Where-Object { $_ })
-if ($bt.Count) { $bt | ForEach-Object { W "- $(Redact $_.FriendlyName): $($_.Status)" } } else { W 'No Bluetooth adapter found.' }
+if ($mt7921Only) {
+  # Paired devices do not describe the PC's advertising capability.
+  Get-Mt7921BluetoothStatus | ForEach-Object { W $_ }
+  W "- Windows Nearby sharing preference: $NearbySharingPref"
+} else {
+  $bt = @(Try-Get { Get-PnpDevice -PresentOnly -Class Bluetooth -ErrorAction Stop | Where-Object { $_.FriendlyName -notmatch 'Enumerator|RFCOMM|LE Generic|Avrcp|Hands-?free|Audio' } | Select-Object -First 6 } | Where-Object { $_ })
+  if ($bt.Count) { $bt | ForEach-Object { W "- $(Redact $_.FriendlyName): $($_.Status)" } } else { W 'No Bluetooth adapter found.' }
+}
 W ''
 
 W '## Discovery timeline'

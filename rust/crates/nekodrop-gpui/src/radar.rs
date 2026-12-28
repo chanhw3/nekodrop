@@ -35,10 +35,17 @@ fn mt7921_discovery_hint(state: &live::Snapshot, zh: bool) -> (String, String, u
     } else if !state.air_link {
         (tr("Waiting for AWDL IPv6", "正在等待 AWDL IPv6 連線"),
          tr("If this persists, click Return Wi-Fi and retry", "若持續等待，請按「還原 Wi-Fi」後再試"), SUB)
+    } else if state.air_beacon_extended && (state.air_beacon_queued || state.air_beacon == Some(true)) {
+        let title = if state.air_beacon_queued {
+            tr("Trying extended Bluetooth", "正在嘗試延伸藍牙廣播")
+        } else {
+            tr("Extended Bluetooth active", "延伸藍牙廣播中")
+        };
+        (title, tr("Keep Photos → Share → AirDrop open on your iPhone", "請讓 iPhone 停留在「照片 → 分享 → AirDrop」"), SUB)
     } else if state.air_beacon_queued {
         (tr("Bluetooth advertising queued", "藍牙廣播排隊中"),
-         tr("Windows is waiting for a slot. Close other Bluetooth sharing apps or turn off Nearby sharing if unused.",
-            "Windows 正在等待藍牙廣播空位。請關閉其他藍牙分享程式，或在未使用時關閉「鄰近分享」。"), SUB)
+         tr("Keep Photos → Share → AirDrop open. Searching via AWDL while Windows waits.",
+            "請讓 iPhone 停留在「照片 → 分享 → AirDrop」，電腦會繼續透過 AWDL 搜尋。"), SUB)
     } else if state.air_beacon != Some(true) {
         let title = if state.air_beacon == Some(false) {
             tr("Bluetooth beacon unavailable", "藍牙廣播無法使用")
@@ -82,10 +89,28 @@ fn mt7921_queued_bluetooth_advertisement_clears_on_next_result_or_reset() {
         s.mt7921_discovery(&queued);
         assert_eq!(s.air_beacon, Some(false));
         assert_eq!(mt7921_discovery_hint(&s, true).0, "藍牙廣播排隊中");
-        assert!(mt7921_discovery_hint(&s, false).1.contains("Nearby sharing"));
+        assert!(mt7921_discovery_hint(&s, false).1.contains("AWDL"));
         s.mt7921_discovery(&next);
         assert!(!s.air_beacon_queued, "{next}");
     }
+}
+
+#[::core::prelude::v1::test]
+fn mt7921_extended_bluetooth_reports_actual_state_and_resets() {
+    use serde_json::json;
+    let mut s = live::Snapshot::default();
+    s.protocols.push("airdrop".into());
+    s.mt7921_discovery(&json!({"event":"link","up":true}));
+    s.mt7921_discovery(&json!({"event":"looking","on":true,"beacon":false,"waiting":true,"extended":true}));
+    assert_eq!(mt7921_discovery_hint(&s, true).0, "正在嘗試延伸藍牙廣播");
+    let active = json!({"event":"looking","on":true,"beacon":true,"extended":true});
+    s.mt7921_discovery(&active);
+    assert_eq!(mt7921_discovery_hint(&s, false).0, "Extended Bluetooth active");
+    s.mt7921_discovery(&json!({"event":"looking","on":true,"beacon":false,"waiting":true}));
+    assert_eq!(mt7921_discovery_hint(&s, true).0, "藍牙廣播排隊中");
+    s.mt7921_discovery(&active);
+    s.mt7921_discovery(&json!({"event":"link","up":false}));
+    assert!(!s.air_beacon_extended);
 }
 
 #[::core::prelude::v1::test]

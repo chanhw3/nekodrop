@@ -549,6 +549,15 @@ async fn run_async(raw_args: Vec<String>) -> ExitCode {
                 incoming.answer(id, accept);
             }
             "set" => apply_set(&cmd, &settings, &events),
+            // Only the local MT7921 service provides these ephemeral hints.
+            // Never use a custom interface, loopback or a caller-specified port.
+            "awdl_neighbor" if MT7921_ONLY && !args.loopback && args.iface == DEFAULT_INTERFACE => {
+                let scope = cmd.get("scope").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+                let address = cmd.get("address").and_then(Value::as_str).and_then(|v| v.parse::<Ipv6Addr>().ok());
+                if let (Some(scope), Some(address)) = (scope, address) {
+                    looking.lock().await.awdl_neighbor(address, scope);
+                }
+            }
             "service_state" => {
                 let keep = cmd
                     .get("keepBleBeaconDuringTransfer")
