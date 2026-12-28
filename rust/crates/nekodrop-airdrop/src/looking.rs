@@ -3,7 +3,7 @@
 //! beacon coordination) and outgoing transfer orchestration (`Sending` with
 //! pre-`/Ask` retries).
 
-use crate::beacon::Beacon;
+use crate::beacon::{Beacon, Phase};
 use crate::engine::{Events, Incoming, Settings};
 use crate::mdns::{Browser, QUERY_PERIOD};
 use crate::netif;
@@ -386,7 +386,7 @@ impl Inner {
         {
             return None;
         }
-        let b = self.beacon.clone().filter(|b| b.on)?;
+        let b = self.beacon.clone().filter(|b| b.on && !b.queued())?;
         self.note_external_repulse(now);
         Some(b)
     }
@@ -426,7 +426,7 @@ impl Inner {
     }
 
     fn set_beacon(&mut self, beacon: Arc<Beacon>) -> Option<u64> {
-        let epoch = beacon.on.then(|| beacon.epoch());
+        let epoch = (beacon.phase() == Phase::Advertising).then(|| beacon.epoch());
         if epoch.is_some() {
             self.expect_answer(Instant::now());
         } else {
@@ -770,16 +770,46 @@ fn wake_again_unanswered(inner: &Arc<Mutex<Inner>>) {
     let now = Instant::now();
     let beacon = {
         let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(b) = g.beacon.clone().filter(|b| b.on) else { return };
+        let Some(b) = g.beacon.clone().filter(|b| b.phase() == Phase::Advertising) else { return };
         if !g.wake_unanswered(now) {
             return;
         }
         g.last_repulse = Some(now);
         b
     };
-    if beacon.repulse() {
+    if beacon.preserve_slot() {
+        // Repeat mDNS discovery without surrendering a hard-won Windows slot.
+        forget_failures(inner);
+        log::info!("Refreshing AirDrop discovery while keeping the Bluetooth advertising slot");
+    } else if beacon.repulse() {
         forget_failures(inner);
         log::info!("Bluetooth beacon re-pulsed (no_answer)");
+    }
+}
+
+fn looking_status(phase: Phase, reason: &str) -> serde_json::Value {
+    let waiting = phase == Phase::Waiting ||
+        (phase == Phase::Unavailable && crate::beacon::waits_for_room(reason));
+    let why = if waiting && reason.is_empty() {
+        "waiting for a free Bluetooth advertisement"
+    } else {
+        reason
+    };
+    serde_json::json!({"on": true, "beacon": phase == Phase::Advertising, "waiting": waiting, "why": why})
+}
+
+#[cfg(test)]
+#[test]
+fn mt7921_only_reports_a_beacon_when_windows_starts_advertising() {
+    for (phase, active, waiting) in [
+        (Phase::Waiting, false, true),
+        (Phase::Advertising, true, false),
+        (Phase::Waiting, false, true),
+        (Phase::Unavailable, false, false),
+    ] {
+        let message = looking_status(phase, "");
+        assert_eq!(message["beacon"], active);
+        assert_eq!(message["waiting"], waiting);
     }
 }
 
@@ -822,7 +852,7 @@ async fn run_looking(
     let mut seen_beacon_epoch: Option<u64> = None;
     let mut retry_beacon = None::<Instant>;
     let mut beacon_failures = 0u32;
-    let mut beacon_queued = false;
+    let mut reported_phase = None;
     let mut seen_pulse = 0;
     let mut reverse_hints = incoming.reverse_hint.subscribe();
     let mut last_direct = None::<Instant>;
@@ -848,20 +878,26 @@ async fn run_looking(
         tokio::select! {
             result = &mut starting, if awaiting_beacon => {
                 awaiting_beacon = false;
-                let (on, reason) = match result {
+                let (leased, phase, reason) = match result {
                     Ok(beacon) => {
                         let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
-                        let status = (beacon.on, beacon.said.clone());
+                        let status = (beacon.on, beacon.phase(), beacon.said.clone());
                         seen_beacon_epoch = g.set_beacon(beacon);
                         status
                     }
-                    Err(_) => (false, "beacon unavailable".to_string()),
+                    Err(_) => (false, Phase::Unavailable, "beacon unavailable".to_string()),
                 };
-                let waiting = !on && crate::beacon::waits_for_room(&reason);
-                events.say("looking", serde_json::json!({"on": true, "beacon": on, "waiting": waiting, "why": reason}));
-                if on {
+                let status = looking_status(phase, &reason);
+                let waiting = status["waiting"] == true;
+                events.say("looking", status);
+                reported_phase = Some(phase);
+                if leased {
+                    // The worker owns the WinRT request even when it is queued.
+                    // Do not start a second acquisition or a second retry timer.
                     beacon_failures = 0;
-                    browser.reset_pacing();
+                    if phase == Phase::Advertising {
+                        browser.reset_pacing();
+                    }
                 } else {
                     beacon_failures = (beacon_failures + 1).min(4);
                     // The client makes room for the beacon on hearing this (#760).
@@ -876,20 +912,28 @@ async fn run_looking(
         if *stop_rx.borrow() {
             break;
         }
-        let restarted = {
+        let (phase, restarted) = {
             let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
-            let epoch = g.beacon.as_ref().filter(|b| b.on).map(|b| b.epoch());
-            epoch.is_some_and(|e| g.observe_epoch(&mut seen_beacon_epoch, e, Instant::now()))
+            let live = g.beacon.as_ref().filter(|b| b.on);
+            let phase = live.map(|b| b.phase());
+            let epoch = live.filter(|_| phase == Some(Phase::Advertising)).map(|b| b.epoch());
+            let first = epoch.is_some() && seen_beacon_epoch.is_none();
+            let now = Instant::now();
+            if first {
+                // First real start after Waiting. Begin the answer timer here,
+                // regardless of how long Windows held the queued request.
+                g.expect_answer(now);
+            }
+            let restarted = epoch.is_some_and(|e| g.observe_epoch(&mut seen_beacon_epoch, e, now));
+            (phase, first || restarted)
         };
         if restarted {
             seen_pulse = forget_failures(&inner);
             browser.reset_pacing();
         }
-        let queued = inner.lock().unwrap_or_else(|e| e.into_inner()).beacon.as_ref().is_some_and(|b| b.queued());
-        if queued != beacon_queued {
-            beacon_queued = queued;
-            events.say("looking", serde_json::json!({"on": true, "beacon": !queued, "waiting": queued,
-                "why": if queued { "waiting for a free Bluetooth advertisement" } else { "" }}));
+        if let Some(phase) = phase.filter(|p| *p != Phase::Paused && Some(*p) != reported_phase) {
+            reported_phase = Some(phase);
+            events.say("looking", looking_status(phase, ""));
         }
         // #431: an interface that stopped working lists nobody; its old peers
         // go away instead of being probed over a dead link.

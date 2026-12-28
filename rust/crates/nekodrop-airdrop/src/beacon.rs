@@ -8,20 +8,22 @@
 //! makes a clean 2.5 s silent gap and a fresh rising edge, which wakes iOS
 //! sharingd; `hold` pauses advertising during bulk transfers, since on combo
 //! cards Bluetooth takes airtime from Wi-Fi.
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// Windows rotates a continuous publisher's random BLE address after 15 minutes
 /// without changing the payload; rotate proactively just beforehand with a fresh
 /// slot-3 nonce so the retiring address cannot empty Apple's `bleHashes` set.
 const PRE_NRPA_ROTATE: Duration = Duration::from_secs(14 * 60);
+const MT7921_ONLY: bool = option_env!("NEKODROP_MT7921_ONLY").is_some();
 const START_WAIT: Duration = Duration::from_secs(5);
 const START_TRIES: u32 = 3;
 const GAP: Duration = Duration::from_millis(2500);
 const TICK: Duration = Duration::from_millis(500);
 
+#[derive(Clone, Copy)]
 enum Cmd {
     Pulse(u64),
     Hold(bool),
@@ -29,7 +31,9 @@ enum Cmd {
     Stop,
 }
 
+#[derive(Default)]
 struct Shared {
+    signal: Signal,
     tx: Option<Sender<Cmd>>,
     refs: u32,
     looking_refs: u32,
@@ -39,8 +43,54 @@ struct Shared {
 }
 
 static BEACON_EPOCH: AtomicU64 = AtomicU64::new(0);
-/// A restart is queued behind other programs' advertisements.
-static BEACON_QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// A live publisher lease can be in the Windows queue without broadcasting.
+/// Each worker owns its signal so a late stop cannot reset a newer search.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    #[default]
+    Unavailable,
+    Waiting,
+    Advertising,
+    Paused,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Publication {
+    phase: Phase,
+    epoch: u64,
+    contended: bool,
+}
+
+#[derive(Clone, Default)]
+struct Signal(Arc<Mutex<Publication>>);
+
+impl Signal {
+    fn get(&self) -> Publication {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update(&self, phase: Phase) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.phase == phase {
+            return;
+        }
+        if state.phase == Phase::Advertising {
+            clear_started_at(state.epoch);
+        }
+        if phase == Phase::Advertising {
+            state.epoch = BEACON_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+            set_started_at(state.epoch, Instant::now());
+            if state.phase == Phase::Waiting {
+                log::info!("Bluetooth beacon on after waiting for an advertising slot");
+            }
+        }
+        if phase == Phase::Waiting {
+            state.contended = true;
+        }
+        state.phase = phase;
+    }
+}
 
 /// Windows keeps an advertisement in `Waiting` while the adapter has no room for
 /// another one. A policy or radio failure ends in `Aborted` instead.
@@ -64,25 +114,27 @@ fn clear_started_at(epoch: u64) {
     clear_epoch_start(&mut BEACON_STARTED_AT.lock().unwrap_or_else(|e| e.into_inner()), epoch);
 }
 
-static SHARED: Mutex<Shared> = Mutex::new(Shared { tx: None, refs: 0, looking_refs: 0, on: false, said: String::new(), thread: None });
+static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(|| Mutex::new(Shared::default()));
 
 /// A handle on the process-wide beacon.
 pub struct Beacon {
     looking: bool,
+    /// The worker accepted this lease. Use phase() to check the actual broadcast.
     pub on: bool,
     pub said: String,
     released: bool,
+    signal: Signal,
 }
 
 impl Beacon {
     #[cfg(test)]
     pub(crate) fn offline() -> Self {
-        Self { looking: false, on: false, said: String::new(), released: true }
+        Self { looking: false, on: false, said: String::new(), released: true, signal: Signal::default() }
     }
 
     pub fn acquire(looking: bool) -> Beacon {
         let mut need_edge = false;
-        let (on, said) = {
+        let (on, said, signal) = {
             let mut s = SHARED.lock().unwrap_or_else(|e| e.into_inner());
             if s.on && s.tx.is_some() {
                 s.refs += 1;
@@ -99,39 +151,54 @@ impl Beacon {
                 let (tx, rx) = channel::<Cmd>();
                 let standby = std::env::var("NEKODROP_BEACON_STANDBY_S").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
                 let hashes = crate::identity::apple().map(|a| a.ble_hashes());
+                s.signal = Signal::default();
+                let signal = s.signal.clone();
                 let thread = std::thread::Builder::new()
                     .name("beacon".into())
-                    .spawn(move || run(rx, ready_tx, looking, standby, hashes))
+                    .spawn(move || run(rx, ready_tx, looking, standby, signal, |recent| start(&hashes, recent)))
                     .ok();
                 let said = ready_rx.recv_timeout(START_WAIT * (START_TRIES + 1)).unwrap_or_else(|_| "no answer".into());
-                s.on = said == "advertising";
+                s.on = said == "leased";
                 s.said = if s.on { String::new() } else { said };
                 if s.on {
                     s.tx = Some(tx);
                     s.refs = 1;
                     s.looking_refs = looking as u32;
                     s.thread = thread;
-                    log::info!("Bluetooth beacon on");
+                    if s.signal.get().phase == Phase::Waiting {
+                        log::info!("Bluetooth beacon waiting for a free advertising slot");
+                    } else if s.signal.get().phase == Phase::Advertising {
+                        log::info!("Bluetooth beacon on");
+                    }
                 } else {
                     log::warn!("no Bluetooth beacon ({}): a receiver shows up only while its own share sheet is open", s.said);
                 }
             }
-            (s.on, s.said.clone())
+            (s.on, s.said.clone(), s.signal.clone())
         };
-        let b = Beacon { looking, on, said, released: !on };
+        let b = Beacon { looking, on, said, released: !on, signal };
         if need_edge && b.repulse() {
             log::info!("Bluetooth beacon re-pulsed (looking_start)");
         }
         b
     }
 
-    /// The beacon was on and cannot get its place back after a restart.
+    pub(crate) fn phase(&self) -> Phase {
+        if self.on { self.signal.get().phase } else { Phase::Unavailable }
+    }
+
     pub fn queued(&self) -> bool {
-        self.on && BEACON_QUEUED.load(Ordering::Acquire)
+        self.on && self.phase() == Phase::Waiting
     }
 
     pub fn epoch(&self) -> u64 {
-        BEACON_EPOCH.load(Ordering::Acquire)
+        self.signal.get().epoch
+    }
+
+    /// Once Windows has made us queue, keep a successful slot during empty
+    /// searches. A restart may take the entire rest of the on-demand session.
+    pub(crate) fn preserve_slot(&self) -> bool {
+        MT7921_ONLY && self.signal.get().contended
     }
 
     pub fn needs_pre_nrpa_rotation(&self, now: Instant) -> bool {
@@ -143,7 +210,7 @@ impl Beacon {
     }
 
     pub fn repulse(&self) -> bool {
-        send(Cmd::Pulse(self.epoch()))
+        self.phase() == Phase::Advertising && send(Cmd::Pulse(self.epoch()))
     }
 
     pub fn hold(&self, on: bool) -> bool {
@@ -242,14 +309,13 @@ fn payload_with_nonce(hashes: &Option<String>, recent: &[[u8; 2]]) -> (Vec<u8>, 
 }
 
 trait Publisher {
-    fn started(&self) -> bool;
+    fn phase(&self) -> Phase;
     fn stop(&self);
 }
 
 #[cfg(windows)]
 mod win {
     use super::*;
-    use std::sync::Arc;
     use windows::Devices::Bluetooth::Advertisement::{
         BluetoothLEAdvertisementPublisher, BluetoothLEAdvertisementPublisherStatus, BluetoothLEAdvertisementPublisherStatusChangedEventArgs,
         BluetoothLEManufacturerData,
@@ -264,8 +330,12 @@ mod win {
     }
 
     impl Publisher for Win {
-        fn started(&self) -> bool {
-            self.p.Status().map(|s| s == BluetoothLEAdvertisementPublisherStatus::Started).unwrap_or(false)
+        fn phase(&self) -> Phase {
+            match self.p.Status() {
+                Ok(BluetoothLEAdvertisementPublisherStatus::Started) => Phase::Advertising,
+                Ok(BluetoothLEAdvertisementPublisherStatus::Waiting) if MT7921_ONLY => Phase::Waiting,
+                _ => Phase::Unavailable,
+            }
         }
         fn stop(&self) {
             let _ = self.p.Stop();
@@ -304,10 +374,16 @@ mod win {
             })();
             match r {
                 Ok(w) => {
-                    let deadline = Instant::now() + START_WAIT;
+                    let began = Instant::now();
+                    let deadline = began + START_WAIT;
                     loop {
                         let st = w.p.Status().unwrap_or(BluetoothLEAdvertisementPublisherStatus::Aborted);
-                        if st == BluetoothLEAdvertisementPublisherStatus::Started {
+                        // A brief Waiting is common during Start. If it persists,
+                        // keep this exact publisher alive and poll it in the worker
+                        // where Stop and Hold can interrupt the wait immediately.
+                        let queued = MT7921_ONLY && st == BluetoothLEAdvertisementPublisherStatus::Waiting
+                            && began.elapsed() >= TICK;
+                        if st == BluetoothLEAdvertisementPublisherStatus::Started || queued {
                             if let Some(nonce) = next_nonce {
                                 record_recent_nonce(recent_nonces, nonce);
                             }
@@ -373,14 +449,20 @@ fn should_rotate_before_nrpa(started_at: Option<Instant>, now: Instant) -> bool 
     started_at.is_some_and(|t| now.duration_since(t) >= PRE_NRPA_ROTATE)
 }
 
-fn run(rx: Receiver<Cmd>, ready: Sender<String>, looking: bool, standby_s: u64, hashes: Option<String>) {
+fn run(
+    rx: Receiver<Cmd>,
+    ready: Sender<String>,
+    looking: bool,
+    standby_s: u64,
+    signal: Signal,
+    mut launch: impl FnMut(&mut Vec<[u8; 2]>) -> Result<Box<dyn Publisher>, String>,
+) {
     let mut recent_nonces = Vec::new();
-    let (mut current_epoch, mut publisher) = match start(&hashes, &mut recent_nonces) {
+    let mut publisher = match launch(&mut recent_nonces) {
         Ok(p) => {
-            let epoch = BEACON_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-            set_started_at(epoch, Instant::now());
-            let _ = ready.send("advertising".into());
-            (epoch, Some(p))
+            signal.update(p.phase());
+            let _ = ready.send("leased".into());
+            Some(p)
         }
         Err(e) => {
             let _ = ready.send(e);
@@ -394,7 +476,7 @@ fn run(rx: Receiver<Cmd>, ready: Sender<String>, looking: bool, standby_s: u64, 
     let mut failures = 0u32;
     let mut retry = Instant::now();
     loop {
-        let mut pulse = false;
+        let mut requested = None;
         // Commands always interrupt the sleep. No health polling is needed
         // while the publisher is intentionally stopped.
         let tick = if held { Duration::from_secs(60) }
@@ -403,11 +485,7 @@ fn run(rx: Receiver<Cmd>, ready: Sender<String>, looking: bool, standby_s: u64, 
             .map_or(tick, |t| t.saturating_duration_since(Instant::now()).min(tick));
         match rx.recv_timeout(wait) {
             Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-            Ok(Cmd::Pulse(req_epoch)) => {
-                if pulse_needed(req_epoch, BEACON_EPOCH.load(Ordering::Acquire)) {
-                    pulse = true;
-                }
-            }
+            Ok(Cmd::Pulse(req_epoch)) => requested = Some(req_epoch),
             Ok(Cmd::Hold(h)) => held = h,
             Ok(Cmd::Mode(l)) => is_looking = l,
             Err(RecvTimeoutError::Timeout) => {}
@@ -415,21 +493,35 @@ fn run(rx: Receiver<Cmd>, ready: Sender<String>, looking: bool, standby_s: u64, 
         if held {
             if let Some(p) = publisher.take() {
                 p.stop();
-                clear_started_at(current_epoch);
+                signal.update(Phase::Paused);
             }
             continue;
         }
+        let observed = publisher.as_ref().map(|p| p.phase());
+        if let Some(phase) = observed {
+            signal.update(phase);
+            if phase == Phase::Waiting {
+                // Retain our place even on a stale pulse or a standby timer.
+                next_standby = standby.map(|d| Instant::now() + d);
+                continue;
+            }
+        }
+        // Check after observing the publisher so a delayed command cannot
+        // interrupt a broadcast that started while we were sleeping.
+        let mut pulse = requested.is_some_and(|e| pulse_needed(e, signal.get().epoch));
         if !pulse && !is_looking && next_standby.is_some_and(|t| Instant::now() >= t) {
             pulse = true;
         }
-        if !pulse && Instant::now() >= retry && !publisher.as_ref().is_some_and(|p| p.started()) {
+        if !pulse && Instant::now() >= retry && observed != Some(Phase::Advertising) {
             pulse = true;
         }
         if pulse {
             if let Some(p) = publisher.take() {
                 p.stop();
             }
-            clear_started_at(current_epoch);
+            if observed == Some(Phase::Advertising) {
+                signal.update(Phase::Paused);
+            }
             // A genuine silent gap, so the next start is a rising edge.
             let until = Instant::now() + GAP;
             let mut stop = false;
@@ -448,17 +540,15 @@ fn run(rx: Receiver<Cmd>, ready: Sender<String>, looking: bool, standby_s: u64, 
                 break;
             }
             if !held {
-                match start(&hashes, &mut recent_nonces) {
+                match launch(&mut recent_nonces) {
                     Ok(p) => {
-                        current_epoch = BEACON_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-                        set_started_at(current_epoch, Instant::now());
+                        signal.update(p.phase());
                         publisher = Some(p);
-                        BEACON_QUEUED.store(false, Ordering::Release);
                         failures = 0;
                         retry = Instant::now();
                     }
                     Err(e) => {
-                        BEACON_QUEUED.store(waits_for_room(&e), Ordering::Release);
+                        signal.update(if waits_for_room(&e) { Phase::Waiting } else { Phase::Unavailable });
                         failures = (failures + 1).min(6);
                         retry = Instant::now() + Duration::from_secs(1 << failures);
                         log::warn!("Bluetooth restart deferred: {e}");
@@ -468,16 +558,81 @@ fn run(rx: Receiver<Cmd>, ready: Sender<String>, looking: bool, standby_s: u64, 
             next_standby = standby.map(|d| Instant::now() + d);
         }
     }
-    clear_started_at(current_epoch);
-    BEACON_QUEUED.store(false, Ordering::Release);
     if let Some(p) = publisher {
         p.stop();
     }
+    signal.update(Phase::Unavailable);
 }
 
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    // The worker runs on this thread with preloaded commands, no BLE hardware
+    // or sleep. Each poll observes the next status on the *same* publisher.
+    struct ScriptedPublisher {
+        phases: std::cell::RefCell<std::vec::IntoIter<Phase>>,
+        signal: Signal,
+        stopped: Sender<Publication>,
+    }
+    impl Publisher for ScriptedPublisher {
+        fn phase(&self) -> Phase {
+            let previous = self.signal.get();
+            if previous.phase == Phase::Waiting {
+                assert_eq!(previous.epoch, 0, "waiting alone cannot count as a wake");
+            }
+            self.phases.borrow_mut().next().expect("unexpected extra poll")
+        }
+        fn stop(&self) {
+            self.stopped.send(self.signal.get()).unwrap();
+        }
+    }
+
+    fn scripted_search(phases: Vec<Phase>, commands: &[Cmd]) -> Publication {
+        let (tx, rx) = channel();
+        for command in commands {
+            tx.send(*command).unwrap();
+        }
+        tx.send(Cmd::Stop).unwrap();
+        let (ready, ready_rx) = channel();
+        let (stopped, stopped_rx) = channel();
+        let signal = Signal::default();
+        let mut publisher = Some(ScriptedPublisher {
+            phases: std::cell::RefCell::new(phases.into_iter()),
+            signal: signal.clone(),
+            stopped,
+        });
+        run(rx, ready, true, 0, signal.clone(), |_| {
+            Ok(Box::new(publisher.take().expect("duplicate publisher")))
+        });
+        assert_eq!(ready_rx.try_recv().unwrap(), "leased");
+        let at_stop = stopped_rx.try_recv().unwrap();
+        assert!(stopped_rx.try_recv().is_err());
+        assert_eq!(signal.get().phase, Phase::Unavailable);
+        at_stop
+    }
+
+    #[test]
+    fn mt7921_waiting_keeps_one_publisher_until_windows_starts_it() {
+        let last = scripted_search(
+            vec![Phase::Waiting, Phase::Waiting, Phase::Waiting, Phase::Advertising],
+            &[Cmd::Pulse(0), Cmd::Mode(true), Cmd::Pulse(0)],
+        );
+        assert_eq!(last.phase, Phase::Advertising);
+        assert!(last.contended && last.epoch > 0);
+    }
+
+    #[test]
+    fn mt7921_stop_hold_and_abort_do_not_promote_waiting_to_started() {
+        for last in [
+            scripted_search(vec![Phase::Waiting], &[]),
+            scripted_search(vec![Phase::Waiting], &[Cmd::Hold(true)]),
+            scripted_search(vec![Phase::Waiting, Phase::Unavailable], &[Cmd::Mode(true)]),
+        ] {
+            assert_eq!(last.epoch, 0);
+            assert_ne!(last.phase, Phase::Advertising);
+        }
+    }
 
     fn assert_type_five(p: &[u8]) {
         assert_eq!(p.len(), 20);

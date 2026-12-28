@@ -87,6 +87,7 @@ pub struct Snapshot {
     pub airdrop_issue: Option<&'static str>,
     pub air_link: bool,
     pub air_beacon: Option<bool>,
+    pub air_beacon_queued: bool,
     pub error: String,
     pub files: Vec<String>,
     pub default_dispatch:Value,
@@ -359,21 +360,20 @@ impl Snapshot {
         true
     }
 
+    fn reset_mt7921_discovery(&mut self) {
+        self.air_link = false;
+        self.air_beacon = None;
+        self.air_beacon_queued = false;
+    }
+
     // A running worker alone proves neither a usable AWDL link nor a BLE advertisement.
     pub(super) fn mt7921_discovery(&mut self, data: &Value) {
         match data["event"].as_str() {
-            Some("ready" | "fatal") => {
-                self.air_link = false;
-                self.air_beacon = None;
-            }
-            Some("link") => {
-                self.air_link = data["up"] == true;
-                if !self.air_link {
-                    self.air_beacon = None;
-                }
-            }
+            Some("link") if data["up"] == true => self.air_link = true,
+            Some("link" | "ready" | "fatal") => self.reset_mt7921_discovery(),
             Some("looking") => {
                 self.air_beacon = if data["on"] == true { data["beacon"].as_bool() } else { None };
+                self.air_beacon_queued = self.air_beacon == Some(false) && data["waiting"] == true;
             }
             _ => {}
         }
@@ -1639,7 +1639,12 @@ async fn run(
                 }
             }
             Input::Frame(ev) => match ev {
-                Ok(v) if s.airdrop_failure(&v) => dirty = true,
+                Ok(v) if s.airdrop_failure(&v) => {
+                    if nekodrop_core::MT7921_ONLY {
+                        s.reset_mt7921_discovery();
+                    }
+                    dirty = true;
+                }
                 Ok(v) => match v["event"].as_str().unwrap_or("") {
                     "protocol.log" if v["protocol"] == "airdrop" => {
                         if let Some(line) = v["data"]["line"].as_str().filter(|line| speed_metric(line)) {
@@ -1698,8 +1703,7 @@ async fn run(
                     }
                     "protocol.stopped" if v["protocol"] == "airdrop" => {
                         if nekodrop_core::MT7921_ONLY {
-                            s.air_link = false;
-                            s.air_beacon = None;
+                            s.reset_mt7921_discovery();
                         }
                         beacon_room = Default::default();
                         tr.air_stopped();
@@ -1807,6 +1811,9 @@ async fn run(
                         dirty = true
                     }
                     "protocol.failed" => {
+                        if nekodrop_core::MT7921_ONLY && v["protocol"] == "airdrop" {
+                            s.reset_mt7921_discovery();
+                        }
                         s.error = format!(
                             "{}: {}",
                             v["protocol"].as_str().unwrap_or(""),

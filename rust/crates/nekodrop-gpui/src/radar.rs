@@ -35,6 +35,10 @@ fn mt7921_discovery_hint(state: &live::Snapshot, zh: bool) -> (String, String, u
     } else if !state.air_link {
         (tr("Waiting for AWDL IPv6", "正在等待 AWDL IPv6 連線"),
          tr("If this persists, click Return Wi-Fi and retry", "若持續等待，請按「還原 Wi-Fi」後再試"), SUB)
+    } else if state.air_beacon_queued {
+        (tr("Bluetooth advertising queued", "藍牙廣播排隊中"),
+         tr("Windows is waiting for a slot. Close other Bluetooth sharing apps or turn off Nearby sharing if unused.",
+            "Windows 正在等待藍牙廣播空位。請關閉其他藍牙分享程式，或在未使用時關閉「鄰近分享」。"), SUB)
     } else if state.air_beacon != Some(true) {
         let title = if state.air_beacon == Some(false) {
             tr("Bluetooth beacon unavailable", "藍牙廣播無法使用")
@@ -57,6 +61,31 @@ fn mt7921_discovery_hint(state: &live::Snapshot, zh: bool) -> (String, String, u
         title.push_str(&format!(" · {} {ch}", tr("Ch", "頻道")));
     }
     (title, detail.into(), color)
+}
+
+#[::core::prelude::v1::test]
+fn mt7921_queued_bluetooth_advertisement_clears_on_next_result_or_reset() {
+    use serde_json::json;
+    let mut s = live::Snapshot::default();
+    s.protocols.push("airdrop".into());
+    let queued = json!({"event":"looking","on":true,"beacon":false,"waiting":true});
+    for next in [
+        json!({"event":"looking","on":true,"beacon":false,"waiting":false}),
+        json!({"event":"looking","on":true,"beacon":false}),
+        json!({"event":"looking","on":true,"beacon":true,"waiting":true}),
+        json!({"event":"looking","on":false,"beacon":false,"waiting":true}),
+        json!({"event":"link","up":false}),
+        json!({"event":"ready"}),
+        json!({"event":"fatal"}),
+    ] {
+        s.mt7921_discovery(&json!({"event":"link","up":true}));
+        s.mt7921_discovery(&queued);
+        assert_eq!(s.air_beacon, Some(false));
+        assert_eq!(mt7921_discovery_hint(&s, true).0, "藍牙廣播排隊中");
+        assert!(mt7921_discovery_hint(&s, false).1.contains("Nearby sharing"));
+        s.mt7921_discovery(&next);
+        assert!(!s.air_beacon_queued, "{next}");
+    }
 }
 
 #[::core::prelude::v1::test]
