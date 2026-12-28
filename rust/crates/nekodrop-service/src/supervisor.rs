@@ -621,7 +621,7 @@ impl SupervisorInner {
         let known = self.rt.known.all().iter().map(|k| {
             json!({"ssid": k.ssid, "auto": k.auto_connect, "hidden": k.hidden})
         }).collect::<Vec<_>>();
-        json!({
+        let mut state = json!({
             "event": events::STATE,
             "radio": self.state.as_str(),
             "mode": self.config.mode.as_wire_str(),
@@ -629,7 +629,6 @@ impl SupervisorInner {
             "stationRetained": self.rt.retained,
             "effectiveMode": self.effective_mode().as_wire_str(),
             "channel": self.channel,
-            "awdlHeard": self.state == RadioState::On && self.rx_awdl > 0,
             "country": self.config.country,
             "fastUnlock": self.config.fast_unlock,
             "coexPlan": self.config.coex_plan,
@@ -662,7 +661,12 @@ impl SupervisorInner {
             "concurrentFallback": self.concurrent_fallback,
             "networks": self.networks(),
             "known": known,
-        })
+        });
+        // Keep the standard service control contract unchanged for other clients.
+        if self.rt.mt7921_only {
+            state["awdlHeard"] = json!(self.state == RadioState::On && self.rx_awdl > 0);
+        }
+        state
     }
 }
 
