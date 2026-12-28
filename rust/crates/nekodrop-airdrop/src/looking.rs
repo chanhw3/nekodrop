@@ -148,9 +148,15 @@ struct SelectedPeer {
 
 /// A live AWDL neighbour is a possible mDNS destination, never a receiver
 /// identity. Keep only fresh link-local candidates, without persisting them.
+struct AwdlHint {
+    peer: std::net::SocketAddrV6,
+    heard: Instant,
+    retried: bool,
+}
+
 #[derive(Default)]
 struct AwdlNeighbors {
-    pending: std::collections::VecDeque<(std::net::SocketAddrV6, Instant)>,
+    pending: std::collections::VecDeque<AwdlHint>,
     last: Option<Instant>,
     sent: u8,
 }
@@ -161,9 +167,9 @@ impl AwdlNeighbors {
             return;
         }
         let peer = std::net::SocketAddrV6::new(addr, crate::mdns::PORT, 0, scope);
-        self.pending.retain(|(p, t)| p != &peer && now.duration_since(*t) < Duration::from_secs(8));
+        self.pending.retain(|hint| hint.peer != peer && now.duration_since(hint.heard) < Duration::from_secs(8));
         if self.pending.len() < 4 {
-            self.pending.push_back((peer, now));
+            self.pending.push_back(AwdlHint { peer, heard: now, retried: false });
         }
     }
 
@@ -171,12 +177,19 @@ impl AwdlNeighbors {
         if self.sent >= 6 || self.last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)) {
             return None;
         }
-        while let Some((peer, at)) = self.pending.pop_front() {
-            if now.duration_since(at) < Duration::from_secs(8) && peer.scope_id() == scope
-                && own.is_some_and(|address| address != *peer.ip())
+        let own = own?;
+        while let Some(hint) = self.pending.pop_front() {
+            let peer = hint.peer;
+            if now.duration_since(hint.heard) < Duration::from_secs(8) && peer.scope_id() == scope
+                && own != *peer.ip()
             {
                 self.last = Some(now);
                 self.sent += 1;
+                // WinAWDL announces reachability once. Allow a single retry
+                // for packet loss without extending freshness or the budget.
+                if !hint.retried && self.sent < 6 {
+                    self.pending.push_back(AwdlHint { retried: true, ..hint });
+                }
                 return Some(peer);
             }
         }
@@ -201,17 +214,24 @@ fn mt7921_neighbor_queries_are_local_fresh_and_limited() {
     q.add(other, 16, now);
     let later = now + Duration::from_secs(9);
     assert!(q.take(16, Some(own), later).is_none());
-    for i in 0..6 {
-        let at = later + Duration::from_secs(i * 2);
+    for i in 0..3 {
+        let at = later + Duration::from_secs(i * 4);
         q.add(other, 16, at);
         q.add(other, 16, at);
+        assert!(q.take(16, None, at).is_none());
         let peer = q.take(16, Some(own), at).unwrap();
         assert_eq!((peer.ip(), peer.port(), peer.scope_id()), (&other, 5353, 16));
-        assert!(q.pending.is_empty());
-        q.add(other, 16, at);
         assert!(q.take(16, Some(own), at).is_none());
+        assert_eq!(q.take(16, Some(own), at + Duration::from_secs(2)), Some(peer));
+        assert!(q.pending.is_empty());
     }
+    q.add(other, 16, later + Duration::from_secs(12));
     assert!(q.take(16, Some(own), later + Duration::from_secs(12)).is_none());
+
+    let mut expiry = AwdlNeighbors::default();
+    expiry.add(other, 16, now);
+    assert!(expiry.take(16, Some(own), now + Duration::from_secs(7)).is_some());
+    assert!(expiry.take(16, Some(own), later).is_none());
 }
 
 struct Inner {
@@ -493,6 +513,15 @@ impl Inner {
     fn may_wake_again(&self, now: Instant) -> bool {
         !self.uploading(now) && !self.hold_until.values().any(|&t| now < t)
             && self.began.is_some_and(|t| now.duration_since(t) >= BEACON_REPULSE_COOLDOWN)
+    }
+
+    // A failed acquire leaves a handle with on == false. It cannot drive
+    // trial timers, but we can still use AWDL while Bluetooth backs off.
+    fn take_awdl_neighbor(&mut self, scope: u32, own: Option<Ipv6Addr>, now: Instant) -> Option<std::net::SocketAddrV6> {
+        if self.awdl_neighbors.pending.is_empty() || !matches!(self.beacon.as_ref()?.phase(), Phase::Waiting | Phase::Unavailable) {
+            return None;
+        }
+        self.awdl_neighbors.take(scope, own, now)
     }
 
     fn set_beacon(&mut self, beacon: Arc<Beacon>) -> Option<u64> {
@@ -1119,11 +1148,10 @@ async fn run_looking(
         // when Windows cannot advertise. The usual mDNS and /Discover
         // checks still own the radar. Never query the LAN or a VPN.
         if option_env!("NEKODROP_MT7921_ONLY").is_some() && idle_search
-            && matches!(phase, Some(Phase::Waiting | Phase::Unavailable))
             && last_direct.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
         {
             let peer = inner.lock().unwrap_or_else(|e| e.into_inner())
-                .awdl_neighbors.take(scope, browser.own(), Instant::now());
+                .take_awdl_neighbor(scope, browser.own(), Instant::now());
             if let Some(peer) = peer {
                 last_direct = Some(Instant::now());
                 log::info!("AirDrop: asking a current AWDL neighbor for its mDNS service");
@@ -1837,6 +1865,21 @@ async fn finish_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mt7921_failed_ble_acquisition_still_allows_awdl_discovery() {
+        let mut g = Inner::new();
+        let now = Instant::now();
+        let own = Some("fe80::1".parse().unwrap());
+        let peer = "fe80::2".parse().unwrap();
+        g.awdl_neighbors.add(peer, 16, now);
+        // Keep the pending hint until the initial Bluetooth attempt resolves.
+        assert!(g.take_awdl_neighbor(16, own, now).is_none());
+        g.set_beacon(Arc::new(Beacon::offline()));
+        let sent = g.take_awdl_neighbor(16, own, now).unwrap();
+        assert_eq!(*sent.ip(), peer);
+        assert_eq!(sent.scope_id(), 16);
+    }
 
     #[test]
     fn mt7921_foreground_refresh_preserves_a_contended_advertising_slot() {
