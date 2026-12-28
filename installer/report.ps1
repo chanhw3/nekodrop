@@ -339,18 +339,68 @@ function Get-DiscoverySummary($attemptLines, $engineLines, [bool]$noClientLog = 
     $rows += '| AirDrop engine: first device listed | - | no current client log; discovery unknown |'
     return $rows
   }
-  $day = $t0.Date
+  # JSON events have only a time of day. Require a dated engine line first,
+  # so an older log's evening events cannot satisfy a new morning attempt.
+  $day = $null
+  $currentEngineSeen = $false
+  $stages = [ordered]@{ 'AirDrop IPv6 link' = ''; 'AirDrop listener' = ''; 'Bluetooth beacon' = '' }
+  $changes = New-Object 'System.Collections.Generic.List[string]'
   $noAnswer = 0
   $peerAt = $null
   foreach ($e in @($engineLines)) {
-    if ($e -match '^\d\d:\d\d:\d\d\.\d+ (\d{4}-\d\d-\d\d) ') { $day = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
-    if (-not ($e -match '^(\d\d):(\d\d):(\d\d)')) { continue }
+    if ($e -match '^\d\d:\d\d:\d\d\.\d+ (\d{4}-\d\d-\d\d) ') {
+      try { $day = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
+      catch { $day = $null }
+    }
+    if (-not $day -or $day -lt $t0.Date -or $e -notmatch '^([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.\d+)? (.*)$') { continue }
     $t = $day.AddHours([int]$Matches[1]).AddMinutes([int]$Matches[2]).AddSeconds([int]$Matches[3])
     if ($t -lt $t0) { continue }
-    if ($e -match 'does not answer yet') { $noAnswer++ }
-    if ($e -match '"event":"peer"') { $peerAt = $t; break }
+    $currentEngineSeen = $true
+    $body = $Matches[4]
+    if (-not $body.StartsWith('{')) {
+      if (-not $peerAt -and $body -match 'does not answer yet') { $noAnswer++ }
+      continue
+    }
+    # Parse only structured events. Never infer success from a warning, a
+    # string such as "false", or include device names, paths or error text.
+    if ($body.Length -gt 8192 -or $body -notmatch '"event"\s*:\s*"(link|receiving|looking|peer)"') { continue }
+    try { $item = ConvertFrom-Json -InputObject $body -ErrorAction Stop } catch { continue }
+    if ($item.event -isnot [string]) { continue }
+    if ($item.event -eq 'peer') {
+      if (-not $peerAt) { $peerAt = $t }
+      continue
+    }
+    if ($item.event -eq 'link' -and $item.up -is [bool]) {
+      $label = 'AirDrop IPv6 link'
+      $status = if ($item.up) { 'up' } else { 'down' }
+    } elseif ($item.event -eq 'receiving' -and $item.on -is [bool]) {
+      $label = 'AirDrop listener'
+      $status = if ($item.on) { 'listening' } else { 'off' }
+    } elseif ($item.event -eq 'looking' -and $item.on -is [bool]) {
+      $label = 'Bluetooth beacon'
+      if (-not $item.on) { $status = 'search stopped' }
+      elseif ($item.beacon -isnot [bool]) { continue }
+      elseif ($item.waiting -is [bool] -and $item.waiting) { $status = 'waiting for a free advertising slot' }
+      elseif ($item.beacon) { $status = 'advertising' }
+      else { $status = 'unavailable' }
+    } else { continue }
+    if ($stages[$label] -ne $status) {
+      $changes.Add("| $label | +$([int]($t - $t0).TotalSeconds) s | $status |")
+      $stages[$label] = $status
+    }
+  }
+  if ($changes.Count -gt 12) {
+    $rows += @($changes | Select-Object -First 6)
+    $rows += '| Additional state changes | - | omitted |'
+    $rows += @($changes | Select-Object -Last 6)
+  } else {
+    $rows += $changes.ToArray()
+  }
+  foreach ($label in $stages.Keys) {
+    if (-not $stages[$label]) { $rows += "| $label | - | not in the log |" }
   }
   $engineRow = if ($peerAt) { "| AirDrop engine: first device listed | +$([int][Math]::Round(($peerAt - $t0).TotalSeconds)) s | after $noAnswer ""does not answer yet"" timeouts |" }
+               elseif ($engineLines -and -not $currentEngineSeen) { '| AirDrop engine: first device listed | - | no dated lines for this start; discovery unknown |' }
                else { "| AirDrop engine: first device listed | - | none since this start; $noAnswer ""does not answer yet"" timeouts |" }
   $rows += $engineRow
   return $rows
@@ -425,9 +475,17 @@ function Hide-UserPaths([string]$s, [string[]]$names) {
 # peer and ask events and its "ask from" line carry the name (#205).
 function Hide-DeviceNames([string]$s) {
   if (-not $s) { return $s }
-  $s = [regex]::Replace($s, '("event":"peer"[^\r\n]*?"name":")(?:[^"\\]|\\.)*"', '$1<device>"')
+  if ($s -match '"event"\s*:\s*"peer"') {
+    $s = [regex]::Replace($s, '("name"\s*:\s*")(?:[^"\\]|\\.)*"', '$1<device>"')
+  }
   $s = [regex]::Replace($s, '("sender":")(?:[^"\\]|\\.)*"', '$1<device>"')
   return [regex]::Replace($s, '(\bask from ).+?( \([^()\r\n]*\):)', '$1<device>$2')
+}
+
+# Kernel-PnP messages contain both the card and its parent. Match the paths
+# themselves, independent of the Windows language and surrounding punctuation.
+function Hide-DeviceInstances([string]$s) {
+  return [regex]::Replace($s, '(?i)((?:PCI|USB)\\{1,2}(?:VEN|VID)_[0-9A-Z_&.-]+\\{1,2})[^\s\\|,;"<>。]+', '$1<instance>')
 }
 
 # Strip Apple ID session tokens and auth headers (matching AppleId.cs export redaction).
@@ -714,6 +772,40 @@ if ($SelfTest) {
       -not $mtkTimeline.Contains('| First MIF (awdld takes the peer as valid) | - | not in the log |')) {
     $fail += 'MediaTek discovery timeline (#576)'
   }
+  $session = @(
+    '19:00:00.000 {"event":"looking","on":true,"beacon":true}',
+    '18:00:00.000 2026-12-17 18:00:00,000 INFO older run',
+    '18:00:01.000 {"event":"peer","name":"old peer"}',
+    '16:29:59.000 2026-12-18 16:29:59,000 INFO worker',
+    '16:30:02.000 {"event":"looking","on":true,"beacon":true}',
+    '16:30:14.000 {"up":true,"event":"link"}',
+    '16:30:14.000 {"on":true,"port":1234,"event":"receiving"}',
+    '16:30:15.000 {"on":true,"beacon":false,"waiting":true,"why":"private text","event":"looking"}',
+    '16:30:16.000 {"event":"looking","on":true,"beacon":"false"}',
+    '16:30:17.000 {"event":"looking","on":true,"beacon":true'
+  )
+  $older = (Get-DiscoverySummary $mtk $session[0..4]) -join [Environment]::NewLine
+  if ($older -notmatch 'discovery unknown' -or $older -match '\| advertising \|') { $fail += 'avoid false success from older events' }
+  $timeline = (Get-DiscoverySummary $mtk $session) -join [Environment]::NewLine
+  if (-not $timeline.Contains('| AirDrop IPv6 link | +11 s | up |') -or
+      -not $timeline.Contains('| AirDrop listener | +11 s | listening |') -or
+      -not $timeline.Contains('| Bluetooth beacon | +12 s | waiting for a free advertising slot |') -or
+      $timeline -match '\| advertising \||private text|old peer|first device listed \| \+') {
+    $fail += 'AirDrop discovery must distinguish a working link from a queued Bluetooth publisher'
+  }
+  $session += @(
+    '16:30:20.000 {"event":"looking","on":true,"beacon":true}',
+    '16:30:21.000 {"name":"private text", "event" : "peer"}',
+    '16:30:30.000 {"event":"looking","on":false}',
+    '16:30:30.000 {"event":"receiving","on":false}',
+    '16:30:30.000 {"event":"link","up":false}'
+  )
+  $timeline = (Get-DiscoverySummary $mtk $session) -join [Environment]::NewLine
+  foreach ($expected in '| Bluetooth beacon | +17 s | advertising |', '| AirDrop engine: first device listed | +18 s |',
+                        '| Bluetooth beacon | +27 s | search stopped |', '| AirDrop listener | +27 s | off |',
+                        '| AirDrop IPv6 link | +27 s | down |') {
+    if (-not $timeline.Contains($expected)) { $fail += "AirDrop timeline missing $expected" }
+  }
   $svcOld = @(
     '2026-11-21 11:00:00 starting: boot (concurrent mode)',
     '2026-11-21 11:00:06 radio: 11:00:06.000 radio: ready on channel 44, waiting for a client',
@@ -799,12 +891,17 @@ if ($SelfTest) {
   }
   $deviceCases = @(
     @('{"event":"peer","id":"<IPv6>","name":"Ann''s iPad Pro","model":null}', '{"event":"peer","id":"<IPv6>","name":"<device>","model":null}'),
+    @('{"name":"Ann''s iPad Pro","event":"peer"}', '{"name":"<device>","event":"peer"}'),
     @('{"event":"asked","id":"r1","sender":"Ann 18Pro","model":"iPhone","files":[{"name":"A001.MOV"}]}', '{"event":"asked","id":"r1","sender":"<device>","model":"iPhone","files":[{"name":"A001.MOV"}]}'),
     @('INFO ask from Ann 18Pro (iPhone): type files, 1 item(s)', 'INFO ask from <device> (iPhone): type files, 1 item(s)')
   )
   foreach ($c in $deviceCases) {
     $got = Hide-DeviceNames $c[0]
     if ($got -ne $c[1]) { $fail += "device name: '$($c[0])' -> '$got'" }
+  }
+  $pnp = '已設定裝置 PCI\VEN_14C3&DEV_7961&REV_00\1&abcd&0&00。 | 父裝置: PCI\VEN_1234&DEV_5678\2&4321 | USB\\VID_1234&PID_1234\\Serial'
+  if ((Hide-DeviceInstances $pnp) -ne '已設定裝置 PCI\VEN_14C3&DEV_7961&REV_00\<instance>。 | 父裝置: PCI\VEN_1234&DEV_5678\<instance> | USB\\VID_1234&PID_1234\\<instance>') {
+    $fail += 'redact child and parent device instances in localized event logs'
   }
   $secretCases = @(
     @('X-Apple-GS-Token: abc123secret', 'X-Apple-GS-Token: <redacted>'),
@@ -909,6 +1006,7 @@ $macMap = @{}
 $ipMap = @{}
 function Redact([string]$s) {
   if (-not $s) { return $s }
+  $s = Hide-DeviceInstances $s
   $i = 0
   foreach ($name in $ssidList) { $i++; $s = Hide-Ssid $s $name "<SSID-$i>" }
   # "event: bss <bssid> <channel> <dBm> <security> <ssid hex>": the name in hex.
@@ -1342,38 +1440,41 @@ if ($start -ge 0) {
   Get-DiscoverySummary $attempt $engineLog $noClientLog | ForEach-Object { W (Redact $_) }
   W ''
 }
-W 'Service (radio ready, AWDL channel and peers, Wi-Fi):'
-W ''
-W '```'
-$lastAwdl = -1
-$timeline = foreach ($line in ($serviceLog | Select-Object -Last 4000)) {
-  # Also what unlocks a passive channel and the first steps of discovery (#11).
-  if ($line -match 'ready on channel|event: peer-channel|event: peer-country|event: channel|moving there|stayed passive|starting:|stopping:|Wi-Fi: joining|event: wifi |gateway|transmitting allowed here|regulatory: firmware notice|is passive: |fast discovery scan done|discovery: first |experimental fast passive-channel unlock') { $line }
-  elseif ($line -match 'rx: \d+ frames, (\d+) (?:AWDL action frames|awdl\b)') {
-    $n = [int]$Matches[1]
-    if (($lastAwdl -le 0 -and $n -gt 0) -or ($n -lt $lastAwdl)) { $line }
-    $lastAwdl = $n
+# The personal build's shareable timeline covers just the latest attempt.
+# Historical excerpts are available in the separate logs.
+if (-not $mt7921Only) {
+  W 'Service (radio ready, AWDL channel and peers, Wi-Fi):'
+  W ''
+  W '```'
+  $lastAwdl = -1
+  $timeline = foreach ($line in ($serviceLog | Select-Object -Last 4000)) {
+    # Also what unlocks a passive channel and the first steps of discovery (#11).
+    if ($line -match 'ready on channel|event: peer-channel|event: peer-country|event: channel|moving there|stayed passive|starting:|stopping:|Wi-Fi: joining|event: wifi |gateway|transmitting allowed here|regulatory: firmware notice|is passive: |fast discovery scan done|discovery: first |experimental fast passive-channel unlock') { $line }
+    elseif ($line -match 'rx: \d+ frames, (\d+) (?:AWDL action frames|awdl\b)') {
+      $n = [int]$Matches[1]
+      if (($lastAwdl -le 0 -and $n -gt 0) -or ($n -lt $lastAwdl)) { $line }
+      $lastAwdl = $n
+    }
   }
+  $timeline | Select-Object -Last 40 | ForEach-Object { W (Redact $_) }
+  W '```'
+  W ''
+  if ($noClientLog) { W 'Client: no current engine.log. Any entries below are historical, not evidence for this radio session.' }
+  else { W 'Client (looking for devices, Bluetooth beacon, peers, transfers):' }
+  W ''
+  W '```'
+  # Huawei Share's own reasons (#146): a refused record's fields and a failed
+  # connection's kind of address; neither line has an error word in it.
+  # The runtime's own "rejected" line comes every 2 s and would push the reasons
+  # out of the last 40: it is counted instead.
+  $rejected = @($engineLog | Where-Object { $_ -match 'detail=huawei_discovery_rejected' }).Count
+  $engineLog | Where-Object { $_ -notmatch 'detail=huawei_discovery_rejected' -and
+                              $_ -match '"event":"(looking|peer|lost|ask|progress|done|error|engine)"|beacon|Traceback|ERROR|WARNING|huawei: (discovery record refused|connect failed|discovery (on|off))' } |
+    Select-Object -Last 40 | ForEach-Object { W (Redact $_) }
+  if ($rejected) { W "(Huawei Share refused $rejected discovery records in this log; the reasons are the \"discovery record refused\" lines)" }
+  W '```'
+  W ''
 }
-$timeline | Select-Object -Last 40 | ForEach-Object { W (Redact $_) }
-W '```'
-W ''
-if ($noClientLog) { W 'Client: no current engine.log. Any entries below are historical, not evidence for this radio session.' }
-else { W 'Client (looking for devices, Bluetooth beacon, peers, transfers):' }
-W ''
-W '```'
-# Huawei Share's own reasons (#146): a refused record's fields and a failed
-# connection's kind of address; neither line has an error word in it.
-# The runtime's own "rejected" line comes every 2 s and would push the reasons
-# out of the last 40: it is counted instead.
-$rejected = @($engineLog | Where-Object { $_ -match 'detail=huawei_discovery_rejected' }).Count
-$engineLog | Where-Object { $_ -notmatch 'detail=huawei_discovery_rejected' -and
-                            $_ -match '"event":"(looking|peer|lost|ask|progress|done|error|engine)"|beacon|Traceback|ERROR|WARNING|huawei: (discovery record refused|connect failed|discovery (on|off))' } |
-  Select-Object -Last 40 | ForEach-Object { W (Redact $_) }
-if ($rejected) { W "(Huawei Share refused $rejected discovery records in this log; the reasons are the \"discovery record refused\" lines)" }
-W '```'
-W ''
-
 W '## Key log lines'
 W ''
 W '```'
@@ -1422,9 +1523,11 @@ foreach ($part in @(
 Write-Host "nekodrop: report written to $reportPath"
 Write-Host "nekodrop: full logs written to $logsPath"
 if (-not $NoOpen) {
-  try { Set-Clipboard -Value $report } catch { }
+  if (-not $mt7921Only) {
+    try { Set-Clipboard -Value $report } catch { }
+    Write-Host 'The report is also on the clipboard. Paste it into a GitHub issue and attach the .txt file.'
+  }
   Start-Process notepad.exe -ArgumentList "`"$reportPath`""
   Start-Process explorer.exe -ArgumentList "/select,`"$reportPath`""
-  Write-Host 'The report is also on the clipboard. Paste it into a GitHub issue and attach the .txt file.'
   Start-Sleep -Seconds 3
 }
