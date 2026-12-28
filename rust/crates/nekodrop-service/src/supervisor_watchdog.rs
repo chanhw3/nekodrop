@@ -524,6 +524,8 @@ impl Supervisor {
                         s.rx_to_us = *n
                     }
                     if let Some(n) = rx_awdl {
+                        // Publish only the transition, not every radio counter update.
+                        changed |= s.rt.mt7921_only && (s.rx_awdl > 0) != (*n > 0);
                         if *n > s.rx_awdl {
                             s.last_awdl_heard = now
                         }

@@ -85,6 +85,8 @@ pub struct Snapshot {
     pub online: bool,
     // Kept separately from transient errors: another protocol may still be online.
     pub airdrop_issue: Option<&'static str>,
+    pub air_link: bool,
+    pub air_beacon: Option<bool>,
     pub error: String,
     pub files: Vec<String>,
     pub default_dispatch:Value,
@@ -355,6 +357,26 @@ impl Snapshot {
             _ => return false,
         }
         true
+    }
+
+    // A running worker alone proves neither a usable AWDL link nor a BLE advertisement.
+    pub(super) fn mt7921_discovery(&mut self, data: &Value) {
+        match data["event"].as_str() {
+            Some("ready" | "fatal") => {
+                self.air_link = false;
+                self.air_beacon = None;
+            }
+            Some("link") => {
+                self.air_link = data["up"] == true;
+                if !self.air_link {
+                    self.air_beacon = None;
+                }
+            }
+            Some("looking") => {
+                self.air_beacon = if data["on"] == true { data["beacon"].as_bool() } else { None };
+            }
+            _ => {}
+        }
     }
 
     fn reload_links(&mut self, value: &Value) {
@@ -1538,6 +1560,10 @@ async fn run(
                     }
                     Action::Clear => {tr.cancel_defaults();d.staged.lock().unwrap().clear()},
                     Action::Service(v) => {
+                        // Include explicit channel requests, but never block a driver handback.
+                        if nekodrop_core::MT7921_ONLY && !settings.discoverable && v["do"] == "start-airdrop" {
+                            continue;
+                        }
                         if v["do"]=="card-manual"||v["do"]=="cards"{s.card_message.clear();}
                         #[cfg(test)]
                         if fixture.is_some() {
@@ -1671,6 +1697,10 @@ async fn run(
                         dirty=true;
                     }
                     "protocol.stopped" if v["protocol"] == "airdrop" => {
+                        if nekodrop_core::MT7921_ONLY {
+                            s.air_link = false;
+                            s.air_beacon = None;
+                        }
                         beacon_room = Default::default();
                         tr.air_stopped();
                         dirty = true;
@@ -1685,6 +1715,9 @@ async fn run(
                     }
 
                     "protocol.event" => {
+                        if nekodrop_core::MT7921_ONLY && v["protocol"] == "airdrop" {
+                            s.mt7921_discovery(&v["data"]);
+                        }
                         if v["protocol"] == "quickshare" && v["data"]["event"] == "bt_ready" {
                             radio.ready(&settings, &v["data"])
                         }

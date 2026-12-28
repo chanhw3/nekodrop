@@ -24,6 +24,68 @@ fn mt7921_requires_idle_service_to_start_and_allows_recovery_on_error() {
     }
 }
 
+fn mt7921_discovery_hint(state: &live::Snapshot, zh: bool) -> (String, String, u32) {
+    let tr = |en, hant| if zh { hant } else { en };
+    let (title, detail, color) = if state.options.first() == Some(&false) {
+        (tr("AirDrop is off", "AirDrop 已關閉"),
+         tr("Right-click the tray icon and enable Allow receiving", "在系統匣圖示按右鍵，勾選「允許接收」"), SUB)
+    } else if !state.protocols.iter().any(|p| p == "airdrop") {
+        (tr("AirDrop worker offline", "AirDrop 程序未執行"),
+         tr("Click Return Wi-Fi, then restart nekodrop", "按「還原 Wi-Fi」，再重新啟動 nekodrop"), RED)
+    } else if !state.air_link {
+        (tr("Waiting for AWDL IPv6", "正在等待 AWDL IPv6 連線"),
+         tr("If this persists, click Return Wi-Fi and retry", "若持續等待，請按「還原 Wi-Fi」後再試"), SUB)
+    } else if state.air_beacon != Some(true) {
+        let title = if state.air_beacon == Some(false) {
+            tr("Bluetooth beacon unavailable", "藍牙廣播無法使用")
+        } else {
+            tr("Waiting for Bluetooth beacon", "正在等待藍牙廣播")
+        };
+        (title, tr("Check Windows Bluetooth and keep this window open", "確認 Windows 藍牙已開啟，並保持視窗開啟"), SUB)
+    } else {
+        let title = if state.wifi["awdlHeard"] == true {
+            tr("AWDL traffic detected", "已收到 AWDL 訊號")
+        } else {
+            tr("Searching for iPhone", "正在搜尋 iPhone")
+        };
+        (title, tr("Unlock iPhone and set AirDrop to Everyone for 10 Minutes", "解鎖 iPhone，將 AirDrop 設為「所有人開放 10 分鐘」"), INK)
+    };
+    let mut title = title.to_owned();
+    if matches!(state.wifi["radio"].as_str(), Some("on" | "ready"))
+        && let Some(ch) = state.wifi["channel"].as_u64().filter(|c| *c > 0)
+    {
+        title.push_str(&format!(" · {} {ch}", tr("Ch", "頻道")));
+    }
+    (title, detail.into(), color)
+}
+
+#[::core::prelude::v1::test]
+fn mt7921_discovery_distinguishes_worker_link_and_beacon() {
+    use serde_json::json;
+    let mut s = live::Snapshot::default();
+    s.wifi = json!({"radio":"on","channel":149});
+    s.options = vec![false];
+    assert!(mt7921_discovery_hint(&s, true).1.contains("允許接收"));
+    s.options[0] = true;
+    s.protocols.push("other".into());
+    assert!(mt7921_discovery_hint(&s, false).0.contains("worker offline"));
+    s.protocols.push("airdrop".into());
+    assert!(mt7921_discovery_hint(&s, true).0.contains("AWDL IPv6"));
+    s.mt7921_discovery(&json!({"event":"link","up":true}));
+    assert!(mt7921_discovery_hint(&s, false).0.starts_with("Waiting"));
+    s.mt7921_discovery(&json!({"event":"looking","on":true,"beacon":false}));
+    assert_eq!(mt7921_discovery_hint(&s, true).0, "藍牙廣播無法使用 · 頻道 149");
+    s.mt7921_discovery(&json!({"event":"looking","on":true,"beacon":true}));
+    assert!(mt7921_discovery_hint(&s, false).1.contains("Everyone for 10 Minutes"));
+    s.wifi["awdlHeard"] = json!(true);
+    assert_eq!(mt7921_discovery_hint(&s, true).0, "已收到 AWDL 訊號 · 頻道 149");
+    assert!(mt7921_discovery_hint(&s, false).1.contains("Everyone for 10 Minutes"));
+    s.wifi["channel"] = json!(0);
+    assert!(!mt7921_discovery_hint(&s, false).0.contains("Ch"));
+    s.mt7921_discovery(&json!({"event":"link","up":false}));
+    assert_eq!((s.air_link, s.air_beacon), (false, None));
+}
+
 pub(super) fn disc(x: f32, y: f32, r: f32, c: u32) -> Div {
     at(x - r, y - r, r * 2., r * 2.).shape(Part::Dot, parts::ROUND).bg(rgb(c))
 }
@@ -688,7 +750,7 @@ impl Ui {
     fn stage(&mut self, width: f32, h: f32, win: &Window, cx: &mut Context<Self>) -> Div {
         let mut d = div().relative().w(px(width)).h(px(h));
         let empty = self.state.devices.is_empty();
-        let hint = if self.page == Main {
+        let hint = if self.page == Main || (nekodrop_core::MT7921_ONLY && empty) {
             self.main_hint()
         } else if empty {
             self.airdrop_hint()
@@ -720,7 +782,8 @@ impl Ui {
                 || (radio == Some("off") && self.state.wifi["mode"] == "ondemand"));
         let starting = air && !self.demo && radio == Some("starting");
         let transferring = self.state.devices.iter().any(nearby::transferring);
-        let listening = ready && self.state.online && win.is_window_active() && hint.is_none();
+        let scanning = nekodrop_core::MT7921_ONLY && self.state.air_link && self.state.air_beacon == Some(true);
+        let listening = ready && self.state.online && win.is_window_active() && (hint.is_none() || scanning);
         let animate = (listening || transferring) && mode == 0 && !self.still && {
             use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
             let hwnd = placement::handle(win) as _;
@@ -879,6 +942,11 @@ impl Ui {
             return None;
         }
         let peers = &self.state.devices;
+        if nekodrop_core::MT7921_ONLY && peers.is_empty() && self.state.options.first() == Some(&false)
+            && matches!(self.state.wifi["radio"].as_str(), Some("off" | "on" | "ready"))
+        {
+            return Some(mt7921_discovery_hint(&self.state, L::code().starts_with("zh")));
+        }
         if nekodrop_core::MT7921_ONLY && self.state.wifi["radio"] == "off"
             && self.state.wifi["modeChanging"] != true && !self.channels_closed()
         {
@@ -965,10 +1033,15 @@ impl Ui {
             }
             return Some((L::t("status.standby"), L::t("radar.standby"), SUB));
         }
-        None
+        nekodrop_core::MT7921_ONLY.then(|| mt7921_discovery_hint(&self.state, L::code().starts_with("zh")))
     }
     pub(super) fn mt7921_button(&self, root: Div, header_y: f32, cx: &mut Context<Self>) -> Div {
-        let (en, zh, action) = mt7921_control(&self.state.wifi);
+        let control = mt7921_control(&self.state.wifi);
+        let (en, zh, action) = if control.2 == Some("start-airdrop") && self.options.first() == Some(&false) {
+            ("Receiving off", "接收已關閉", None)
+        } else {
+            control
+        };
         let label = if L::code().starts_with("zh") { zh } else { en };
         let color = if self.state.wifi["radio"] == "error" { RED } else { TEAL };
         let entry = at(if skin::mac() { 190. } else { 146. }, header_y + 6., 126., 28.)
@@ -1307,7 +1380,10 @@ impl Ui {
             .child(at(side,0.,180.,stage_top).flex().items_center().gap(px(7.))
                 .child(label(L::t("main.nearby"),14.,INK).font_weight(FontWeight::MEDIUM))
                 .when(n>0,|v|v.child(numeric(label(n.to_string(),12.,SUB)))));
-        let views: &[usize] = if self.demo || self.live.is_none() {
+        let mt7921_tools = nekodrop_core::MT7921_ONLY && !self.demo && self.live.is_some();
+        let views: &[usize] = if mt7921_tools {
+            &[]
+        } else if self.demo || self.live.is_none() {
             &[0, 1, 2]
         } else {
             &self.state.views
@@ -1360,6 +1436,36 @@ impl Ui {
                     ));
                 },
             ))
+        }
+        if mt7921_tools {
+            let zh = L::code().starts_with("zh");
+            let y = stage_top / 2. - 14.;
+            let x = width - side - 92.;
+            nearby_block = nearby_block.child(click(
+                button(x, y, 92., 28., if zh { "診斷報告" } else { "Diagnostics" }, false),
+                92810, cx, |_, _, _| {
+                    // Run only the copy next to the installed executable. The script
+                    // opens the local report and asks for elevation if necessary.
+                    let result = about::launch_logs();
+                    if result != "about.started" {
+                        let message = L::t(result);
+                        std::thread::spawn(move || {
+                            rfd::MessageDialog::new().set_title("nekodrop")
+                                .set_description(message).show();
+                        });
+                    }
+                },
+            ));
+            if mt7921_control(&self.state.wifi).2 == Some("start-airdrop")
+                && self.state.wifi["pinChannel"] == 0 && self.options.first() != Some(&false)
+            {
+                nearby_block = nearby_block.child(click(
+                    button(x - 106., y, 98., 28., if zh { "啟動 · 頻道 6" } else { "Start · ch. 6" }, false),
+                    92811, cx, |ui, _, _| {
+                        ui.dispatch(live::Action::Service(serde_json::json!({"do":"start-airdrop","channel":6})));
+                    },
+                ));
+            }
         }
         nearby_block=nearby_block.child(stage);
         let mut body = div()

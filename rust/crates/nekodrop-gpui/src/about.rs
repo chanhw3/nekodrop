@@ -476,7 +476,7 @@ impl Action {
 
 // Use the same installed collector as the Start menu; never resolve scripts
 // relative to a dragged file or the process working directory.
-fn launch_logs() -> &'static str {
+pub(super) fn launch_logs() -> &'static str {
     let Ok(exe) = std::env::current_exe() else {
         return "report.missing";
     };

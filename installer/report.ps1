@@ -240,10 +240,17 @@ function Test-KnownWifiId([string]$InstanceId) {
   return ($c.Kind -eq 'supported' -or $WifiChips.ContainsKey($c.VendorId + ':' + $c.DeviceId))
 }
 
-function Select-SupportedWifiCard($Devices) {
+function Get-ServiceConfigName([bool]$mt7921Only) {
+  if ($mt7921Only) { return 'service-mt7921.json' }
+  return 'service.json'
+}
+
+function Select-SupportedWifiCard($Devices, [bool]$mt7921Only = $false) {
   $fallback = $null
   foreach ($dev in $Devices) {
     if ($dev.InstanceId -notlike 'PCI\*' -and $dev.InstanceId -notlike 'USB\*') { continue }
+    # Mirror card::is_mt7921 so the reported driver belongs to the selected radio.
+    if ($mt7921Only -and $dev.InstanceId -notmatch '^PCI\\VEN_14C3&DEV_(7961|0608)(?=&|\\|$)') { continue }
     $kind = (Classify-WifiCard $dev.InstanceId $dev.FriendlyName).Kind
     if ($kind -like 'supported*' -or $kind -eq 'intel-be-exp') {
       # RTL8821CU: prefer the WLAN function MI_02 over the composite parent.
@@ -620,6 +627,11 @@ if ($SelfTest) {
   $be211On7740 = [pscustomobject]@{ InstanceId = 'PCI\VEN_8086&DEV_7740&SUBSYS_01108086'; FriendlyName = $be211.FriendlyName }
   $generic7740 = [pscustomobject]@{ InstanceId = 'PCI\VEN_8086&DEV_7740&SUBSYS_01108086'; FriendlyName = 'Intel(R) Wi-Fi 7 (CNVi)' }
   if ((Select-SupportedWifiCard @($be200)) -ne $be200) { $fail += 'BE200 missing from supported card summary' }
+  $mt7921 = [pscustomobject]@{ InstanceId = 'PCI\VEN_14C3&DEV_7961&SUBSYS_796114C3\4&1'; FriendlyName = 'MediaTek MT7921' }
+  if ((Get-ServiceConfigName $true) -ne 'service-mt7921.json' -or (Get-ServiceConfigName $false) -ne 'service.json' -or
+      (Select-SupportedWifiCard @($be200, $mt7921) $true) -ne $mt7921 -or (Select-SupportedWifiCard @($be200) $true)) {
+    $fail += 'MT7921-only service configuration and radio selection'
+  }
   if ((Select-SupportedWifiCard @($beOn7740)) -ne $beOn7740) { $fail += 'BE201 on 7740 missing from supported card summary' }
   if ((Select-SupportedWifiCard @($be211On7740, $generic7740, $axOn7740)) -ne $axOn7740) { $fail += 'expected only the AX211 as a supported 7740 card besides the BE201' }
   if (Test-KnownWifiId $badA840.InstanceId) { $fail += '5-digit DEV_A8401 matched as a known Wi-Fi ID' }
@@ -836,6 +848,10 @@ $state = Join-Path $env:ProgramData 'nekodrop'
 $app = $PSScriptRoot
 # Downloaded on its own (for an older nekodrop): the installed copy's folder.
 if (-not ((Test-Path (Join-Path $app 'nekodrop-engine.exe')) -or (Test-Path (Join-Path $app 'nekodrop-service-rs.exe')) -or (Test-Path (Join-Path $app 'NekoDropService.exe')))) { $app = Join-Path $env:ProgramFiles 'nekodrop' }
+# Settings are separate, but the two builds still share service.log and engine.log.
+# A leftover settings file from an earlier install cannot identify the current build.
+$mt7921Only = Test-Path -LiteralPath (Join-Path $app 'mt7921-airdrop-only') -PathType Leaf
+$configName = Get-ServiceConfigName $mt7921Only
 $stamp = Get-Date -Format 'yyyyMMdd-HHmm'
 $reportPath = Join-Path $OutDir "nekodrop-report-$stamp.md"
 $logsPath = Join-Path $OutDir "nekodrop-logs-$stamp.txt"
@@ -926,11 +942,11 @@ $exe = @((Join-Path $app 'nekodrop-engine.exe'), (Join-Path $app 'nekodrop-servi
 if (-not $exe) { $exe = Join-Path $app 'nekodrop-engine.exe' }
 $version = Try-Get { (Get-Item (Join-Path $app 'nekodrop.exe')).VersionInfo.ProductVersion }
 if (-not $version) { $version = Try-Get { (Get-Item $exe).VersionInfo.ProductVersion } }
-$config = Try-Get { Get-Content (Join-Path $state 'service.json') -Raw | ConvertFrom-Json }
+$config = Try-Get { Get-Content -LiteralPath (Join-Path $state $configName) -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop }
 # Every present device once: the supported card and the other wireless cards
 # below both come from it.
 $pnpAll = @(Try-Get { Get-PnpDevice -PresentOnly } | Where-Object { $_ })
-$card = Select-SupportedWifiCard $pnpAll
+$card = Select-SupportedWifiCard $pnpAll $mt7921Only
 # A device property as text ('' when missing); any device, not only $card, so
 # the report can show an unsupported card's driver too.
 function Dev-Prop([string]$instanceId, [string]$key) {
@@ -1036,6 +1052,9 @@ W ''
 W "- nekodrop: $(if ($version) { $version } else { 'not found at ' + (Redact $app) })"
 W "- Windows: $(if ($os) { $os.Caption }) $(if ($cv) { $cv.DisplayVersion }) (build $(if ($cv) { "$($cv.CurrentBuild).$($cv.UBR)" }))"
 W "- Service: $(if ($svc) { "$($svc.Status), start $svcStart" } else { 'not installed' }); mode $(if ($config) { $config.Mode } else { '?' })"
+if ($mt7921Only) {
+  W "- MT7921 AirDrop-only profile: $configName ($(if ($config) { 'loaded' } else { 'missing or unreadable' }))"
+}
 # Without a supported card, say which card is there and why it is not (#16).
 $cardSummary = if ($card) { "$($card.FriendlyName) ($($card.InstanceId -replace '\\[^\\]+$', ''))" }
   elseif ($otherWireless.Count) { "no supported Wi-Fi card found; detected $(Wireless-Summary $otherWireless[0])$(if ($otherWireless.Count -gt 1) { " (+$($otherWireless.Count - 1) more below)" })" }

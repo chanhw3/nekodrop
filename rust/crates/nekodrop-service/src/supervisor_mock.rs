@@ -2127,6 +2127,7 @@ pub fn selftest() {
     rtl_fragmented_dma();
     retry_and_cancel();
     mt7921_ignores_stale_mode_and_releases_after_last_transfer_despite_keepalives();
+    mt7921_channel_probe_is_session_only_and_releases_the_driver();
     control_contract()
 }
 
@@ -2248,6 +2249,49 @@ fn category_retries_failed_reset_with_a_limit() {
         expected[0] = true;
         assert_eq!(h.state().categories, expected);
     }
+}
+
+#[cfg_attr(test, test)]
+fn mt7921_channel_probe_is_session_only_and_releases_the_driver() {
+    let profile = crate::card_catalog::match_active(r"PCI\VEN_14C3&DEV_7961").unwrap();
+    let hw = Arc::new(MockHardwareBackend::with_profile(profile));
+    let mut config = ServiceConfig { country: "TW".into(), ..Default::default() };
+    restrict_mt7921(&mut config);
+    let s = Supervisor::with_backend(config, &RadioPluginHost::default(), hw.clone());
+    s.lock().rt.mt7921_only = true;
+    let t = Instant::now();
+    s.boot();
+    s.tick(t);
+    for bad in [json!(44), json!(null), json!("6")] {
+        s.dispatch(1, &json!({"do":"start-airdrop","channel":bad}), t);
+        s.tick(t);
+        assert!(!hw.state().proxy);
+        assert_eq!(s.lock().config.mode, NetMode::Off);
+    }
+    s.dispatch(1, &json!({"do":"start-airdrop","channel":6}), t);
+    s.tick(t);
+    assert_eq!(hw.state().last_launch.as_ref().unwrap().args[0], "6");
+    hw.line("ready on channel 6");
+    s.tick(t);
+    assert_eq!(s.snapshot()["awdlHeard"], false);
+    s.dispatch(1, &json!({"do":"start-airdrop"}), t);
+    hw.line("rx: 100 frames, 10 awdl, 5 addressed to us");
+    s.tick(t + sec(1));
+    assert_eq!(s.snapshot()["channel"], 6);
+    assert_eq!(s.snapshot()["awdlHeard"], true);
+    s.dispatch(1, &json!({"do":"transfer-done"}), t + sec(1));
+    s.tick(t + sec(7));
+    assert_eq!(s.state(), RadioState::Off);
+    assert!(!hw.state().proxy);
+    assert_eq!(s.snapshot()["awdlHeard"], false);
+    assert_eq!(s.snapshot()["pinChannel"], 0);
+    hw.ordered(&["backup", "proxy", "vendor", "restore-wlan"]);
+    s.dispatch(1, &json!({"do":"start-airdrop"}), t + sec(8));
+    s.tick(t + sec(8));
+    assert_eq!(hw.state().last_launch.as_ref().unwrap().args[0], "149");
+    s.dispatch(1, &json!({"do":"stop"}), t + sec(9));
+    s.tick(t + sec(9));
+    assert!(!hw.state().proxy);
 }
 
 #[cfg_attr(test, test)]

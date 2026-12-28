@@ -429,6 +429,9 @@ impl SupervisorInner {
         .unwrap_or(6)
     }
     fn start(&mut self, restart: bool) {
+        self.start_on(restart, None)
+    }
+    fn start_on(&mut self, restart: bool, initial_channel: Option<i32>) {
         if self.config.paused_after_quit || self.effective_mode() == NetMode::Off {
             return;
         }
@@ -449,7 +452,8 @@ impl SupervisorInner {
         self.rt.retries = 0;
         self.rt.dma_until = None;
         self.rt.avoid5 = false;
-        self.queue(Work::Launch(self.channel()))
+        let channel = initial_channel.unwrap_or_else(|| self.channel());
+        self.queue(Work::Launch(channel))
     }
     fn stop(&mut self) {
         self.rt.resume = false;
@@ -625,6 +629,7 @@ impl SupervisorInner {
             "stationRetained": self.rt.retained,
             "effectiveMode": self.effective_mode().as_wire_str(),
             "channel": self.channel,
+            "awdlHeard": self.state == RadioState::On && self.rx_awdl > 0,
             "country": self.config.country,
             "fastUnlock": self.config.fast_unlock,
             "coexPlan": self.config.coex_plan,
@@ -1030,10 +1035,18 @@ impl Supervisor {
                 {
                     return vec![s.snapshot()];
                 }
+                // A one-session 2.4 GHz probe. Don't pin the radio, override a
+                // configured pin, or save a channel unless we hear a real peer.
+                let initial_channel = match cmd.get("channel") {
+                    None => None,
+                    Some(v) if v.as_i64() == Some(6) && s.effective_pin() == 0 => Some(6),
+                    _ => return vec![s.snapshot()],
+                };
+                s.rt.peer = None;
                 s.config.mode = NetMode::OnDemand;
                 s.detail.clear();
                 s.last_use = now;
-                s.start(false);
+                s.start_on(false, initial_channel);
             }
             "stop" => {
                 // An explicit return may retry a previous failed hand-back.
