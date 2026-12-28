@@ -2128,6 +2128,7 @@ pub fn selftest() {
     retry_and_cancel();
     mt7921_ignores_stale_mode_and_releases_after_last_transfer_despite_keepalives();
     mt7921_channel_probe_is_session_only_and_releases_the_driver();
+    mt7921_panel_notifications_cannot_extend_idle_but_a_transfer_can();
     control_contract()
 }
 
@@ -2249,6 +2250,54 @@ fn category_retries_failed_reset_with_a_limit() {
         expected[0] = true;
         assert_eq!(h.state().categories, expected);
     }
+}
+
+#[cfg_attr(test, test)]
+fn mt7921_panel_notifications_cannot_extend_idle_but_a_transfer_can() {
+    let profile = crate::card_catalog::match_active(r"PCI\VEN_14C3&DEV_7961").unwrap();
+    let hw = Arc::new(MockHardwareBackend::with_profile(profile));
+    let mut config = ServiceConfig { country: "HK".into(), ..Default::default() };
+    restrict_mt7921(&mut config);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let lines = log.clone();
+    let s = Supervisor::with_backend(config, &RadioPluginHost::default(), hw.clone())
+        .with_log_callback(Arc::new(move |line| lines.lock().unwrap().push(line.to_owned())));
+    s.lock().rt.mt7921_only = true;
+    let t = Instant::now();
+    s.boot();
+    s.tick(t);
+    let start = |now| {
+        s.dispatch(1, &json!({"do":"start-airdrop"}), now);
+        s.tick(now);
+        hw.line("ready on channel 149");
+        s.tick(now);
+        assert_eq!(s.state(), RadioState::On);
+    };
+    start(t);
+    for (delay, visible) in [(10, true), (55, false), (60, true), (89, true)] {
+        s.dispatch(1, &json!({"do":"panel-visible","on":visible}), t + sec(delay));
+        hw.line("rx: 100 frames, 99 awdl, 0 addressed to us");
+        s.tick(t + sec(delay));
+        assert!(hw.state().proxy);
+    }
+    s.tick(t + sec(91));
+    assert!(!hw.state().proxy);
+    assert_eq!(s.state(), RadioState::Off);
+    hw.ordered(&["backup", "proxy", "vendor", "restore-wlan"]);
+    let messages = log.lock().unwrap().join("\n");
+    assert!(messages.contains("MT7921 AirDrop ready: idle timeout 90 s"));
+    assert!(messages.contains("stopping: idle"));
+    assert!(messages.contains("MT7921 driver restored: original Windows driver and WLAN interface verified"));
+
+    // Active jobs still renew the deadline, then release five seconds after completion.
+    let next = t + sec(100);
+    start(next);
+    s.dispatch(1, &json!({"do":"touch"}), next + sec(80));
+    s.tick(next + sec(91));
+    assert!(hw.state().proxy);
+    s.dispatch(1, &json!({"do":"transfer-done"}), next + sec(92));
+    s.tick(next + sec(97));
+    assert!(!hw.state().proxy);
 }
 
 #[cfg_attr(test, test)]

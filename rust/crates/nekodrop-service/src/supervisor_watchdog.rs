@@ -439,7 +439,11 @@ impl Supervisor {
             match ev {
                 Ready { channel } => {
                     if s.state != RadioState::On {
-                        s.last_use = now
+                        s.last_use = now;
+                        if s.rt.mt7921_only {
+                            let idle = s.config.idle_seconds.clamp(15, 600);
+                            s.note(format!("MT7921 AirDrop ready: idle timeout {idle} s"));
+                        }
                     }
                     s.state = RadioState::On;
                     s.mode_changing = false;

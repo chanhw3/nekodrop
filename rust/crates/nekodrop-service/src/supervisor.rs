@@ -515,7 +515,11 @@ impl SupervisorInner {
         let before = self.visible_panels.is_empty();
         if visible {
             self.visible_panels.insert(id);
-            self.last_use = now
+            // A reopened panel or drag event isn't a transfer. The personal
+            // profile renews the idle deadline only for actual activity.
+            if !self.rt.mt7921_only {
+                self.last_use = now
+            }
         } else {
             self.visible_panels.remove(&id);
         }

@@ -100,6 +100,9 @@ impl Supervisor {
             }
             // Do not announce Off until the original driver and WLAN interface
             // are usable. The worker gate serializes recovery with the next wake.
+            if claimed {
+                self.log("returning MT7921 Wi-Fi card to Windows");
+            }
             let restored = crate::recovery::return_mt7921(
                 base, &c, &preferred, cfg.card_off_bus || !claimed || reset,
             ).map_err(|e| format!("MT7921 handback failed: {e}"))?;
@@ -246,6 +249,9 @@ impl Supervisor {
         s.rt.scan_at = None;
         s.rt.scan_backoff_at = None;
         if s.rt.mt7921_only {
+            if restored {
+                s.note("MT7921 driver restored: original Windows driver and WLAN interface verified");
+            }
             s.config.mode = NetMode::Off;
             s.rt.resume = false;
             self.save(&s);
